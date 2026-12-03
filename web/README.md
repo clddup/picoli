@@ -14,9 +14,13 @@ python3 -I -m http.server 8080 --bind 127.0.0.1 --directory dist
 
 访问 `http://127.0.0.1:8080`。页面支持拖放与批量选择、强度调整、原图／结果分界对比、原尺寸查看和单张／ZIP 下载。图片仅在本地 Worker 中处理，不发送到服务器。
 
-页面完全自适应每张图片所需的内存工作集，无需手动选择内存预算，也不弹出确认框。批量处理时根据设备 CPU 核数与单图像素规模自动调度多 Worker 并发（中小图复用 Worker 并行处理，超大图降低并发并在完成后立即销毁 Worker 释放线性内存）。图片尺寸、Alpha 和压缩强度不受内存适配影响；如果实际设备物理内存不足，Worker 会返回明确的错误提示，页面保持可操作。
+页面自动适配每张图片所需的内存工作集，无需手动选择内存预算，也不弹出确认框。导入时读取 PNG/JPEG 文件头获得尺寸，不等待预览图片解码；过长或损坏的 JPEG 头无法确定尺寸时，该图片单独处理，由 Rust 核心执行最终校验。缩略图按需加载，列表复用已有节点，并将同一帧内的状态变化合并刷新。
 
-部署由 `.github/workflows/pages.yml` 管理。每次 `main` 更新后，Actions 从同一提交构建核心和页面，将静态产物写入 `gh-pages`，再通过官方 Pages Action 部署。不要手工修改 `gh-pages`；页面底部的提交号指向实际构建版本。
+批量调度同时考虑 CPU 核数和预估工作集，也计算复用 Worker 保留的高水位内存。当浏览器提供粗略的 `navigator.deviceMemory` 时，调度目标为其四分之一；否则采用 512 MiB 的保守目标。这个目标不是可用内存探测或单图大小上限：超过目标的图片仍单独运行，核心的自动预算、尺寸、Alpha 和压缩强度保持不变。
+
+等待中的大图允许后面能放入剩余内存的小图补位，但补位次数有限，避免大图一直等待。移除尚未开始的任务后，Worker 不再压缩该任务；停止会终止所有活动 Worker，并将未开始的任务标为已停止。内存估算不能保证操作系统不会终止浏览器进程；Worker 能返回的运行错误会显示在对应图片上。
+
+部署由 `.github/workflows/pages.yml` 管理。拉取请求和 `main` 更新都运行 Rust 格式、Clippy、测试，以及 WASM/前端回归检查；只有 `main` 可以发布静态产物到 `gh-pages` 和 GitHub Pages。不要手工修改 `gh-pages`；页面底部的提交号指向实际构建版本。
 
 ## 压缩接口
 
@@ -47,11 +51,13 @@ export async function compress(file) {
 
 压缩接口是同步的，建议放入 Dedicated Web Worker，避免阻塞页面。当前没有进度回调或协作取消接口；需要取消时终止 Worker。
 
-Demo 使用 `engine-client.js` 和 `compress-worker.js` 调用完整压缩接口，通过可转移的 `ArrayBuffer` 传递输入和输出。文件依次处理，每张完成后释放 Worker；停止操作会直接终止当前 Worker，清空队列也会释放预览 URL。页面显示真实的文件级状态，不显示虚构的百分比进度。实际压缩超过 3 分钟时会提示继续等待，而不是立即终止；单张压缩的最终超时上限为 15 分钟，加载阶段仍限制为 3 分钟，且可随时手动停止。
+Demo 使用 `engine-client.js` 和 `compress-worker.js` 调用完整压缩接口，通过可转移的 `ArrayBuffer` 传递输入和输出。中小图复用 Worker，大图完成、内存调度需要回收空闲堆，或批次结束时销毁 Worker；清空队列也会释放预览 URL。页面显示真实的文件级状态，不显示虚构的百分比进度。实际压缩超过 3 分钟时会提示继续等待，而不是立即终止；单张压缩的最终超时上限为 15 分钟，加载阶段仍限制为 3 分钟，且可随时手动停止。
 
 `worker.js` 保留为旧的基线编码协议示例，支持 `capabilities` 和 `baseline-encode`，不是 Demo 使用的压缩入口。
 
 ## Node 验证
+
+运行 `node --test web/tests/*.test.mjs scripts/wasm-bench.test.mjs` 检查文件头预检、内存调度、补位公平性、删除/停止、列表节点复用及基准工具。运行 `node web/tests/wasm-smoke.mjs` 和 `node scripts/wasm-bench.mjs smoke` 检查实际 WASM；固定样本、尺寸基准和多次计时的使用方式见 [基准说明](../scripts/README.md)。Node 测试不替代浏览器交互与大图内存测试。
 
 `smoke.mjs` 执行 Web 目标的 WASM 绑定，将基线编码结果与原生 `baseline` 报告比较：
 

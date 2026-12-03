@@ -3,17 +3,35 @@ name: Deploy demo to GitHub Pages
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions: {}
 
 concurrency:
-  group: github-pages
+  group: github-pages-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Rust checks
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check core formatting, lint and tests
+        run: |
+          cargo +stable fmt --all -- --check
+          cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+          cargo +stable test --locked --workspace
+
   build:
-    if: github.ref == 'refs/heads/main'
+    needs: check
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -68,8 +86,9 @@ jobs:
           for file in web/*.js web/pkg/picoli_wasm.js; do
             node --input-type=module --check < "$file"
           done
-          node --test web/tests/*.test.mjs
+          node --test web/tests/*.test.mjs scripts/wasm-bench.test.mjs
           node web/tests/wasm-smoke.mjs
+          node scripts/wasm-bench.mjs smoke
       - name: Assemble static site
         run: node scripts/build-site.mjs
       - name: Upload Pages artifact
@@ -78,6 +97,7 @@ jobs:
           path: dist
 
   publish-artifacts:
+    if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
     permissions:

@@ -11,6 +11,54 @@ test('file type follows bytes, not extension or MIME', async () => {
   await assert.rejects(inspectFile(new File(['<svg></svg>'], 'image.png')), /JPG 和 PNG/);
 });
 
+function pngHeader(width, height) {
+  const bytes = new Uint8Array(33);
+  bytes.set(png);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(8, 13); view.setUint32(12, 0x49484452);
+  view.setUint32(16, width); view.setUint32(20, height);
+  return bytes;
+}
+
+function jpegHeader(width, height, marker = 0xc0, prefix = []) {
+  return new Uint8Array([255, 216, ...prefix, 255, marker, 0, 11, 8, height >> 8, height & 255, width >> 8, width & 255, 1, 1, 0x11, 0, 255, 217]);
+}
+
+test('PNG dimensions are ready before any browser image decode', async () => {
+  const info = await inspectFile(new File([pngHeader(4464, 3173)], 'large.png'));
+  assert.deepEqual(info.dimensions, { width: 4464, height: 3173 });
+  assert.equal((await inspectFile(new File([pngHeader(0, 40)], 'zero.png'))).dimensions, undefined);
+  assert.equal((await inspectFile(new File([pngHeader(0xffffffff, 0xffffffff)], 'overflow.png'))).dimensions, undefined);
+  assert.equal((await inspectFile(new File([png], 'truncated.png'))).dimensions, undefined);
+});
+
+test('JPEG header dimensions support baseline/progressive frames and skip APP markers and fill bytes', async () => {
+  for (const marker of [0xc0, 0xc1, 0xc2]) {
+    const info = await inspectFile(new File([jpegHeader(1707, 1221, marker, [255, 255, 225, 0, 5, 3, 2, 1])], 'photo.jpg'));
+    assert.deepEqual(info.dimensions, { width: 1707, height: 1221 });
+  }
+});
+
+test('invalid JPEG segments stay unknown without inventing small dimensions', async () => {
+  for (const bytes of [[255, 216, 255, 225, 0, 0], [255, 216, 255, 225, 255, 255], [255, 216, 255, 218, 0, 2], [255, 216, 255, 192, 0, 3, 8]]) {
+    assert.equal((await inspectFile(new File([new Uint8Array(bytes)], 'bad.jpg'))).dimensions, undefined);
+  }
+});
+
+test('JPEG inspection skips payload without reading the full file, and bounds preflight work', async () => {
+  const app = new Uint8Array(65537);
+  app.set([255, 225, 255, 255]);
+  const frame = jpegHeader(800, 600).subarray(2);
+  const file = new File([new Uint8Array([255, 216]), app, frame], 'metadata.jpg');
+  const reads = [];
+  const info = await inspectFile({ size: file.size, slice(start, end) { reads.push([start, end]); return file.slice(start, end); } });
+  assert.deepEqual(info.dimensions, { width: 800, height: 600 });
+  assert.ok(reads.every(([a, b]) => b - a <= 4096));
+  assert.ok(reads.reduce((sum, [a, b]) => sum + b - a, 0) < 8192);
+  const long = new File([new Uint8Array([255, 216]), ...Array(17).fill(app), frame], 'long-metadata.jpg');
+  assert.equal((await inspectFile(long)).dimensions, undefined);
+});
+
 test('empty and oversized inputs fail before allocation', async () => {
   await assert.rejects(inspectFile(new File([], 'empty.png')), /空/);
   await assert.rejects(inspectFile({ size: MAX_INPUT_BYTES + 1, slice() { throw new Error('must not read'); } }), /256 MiB/);

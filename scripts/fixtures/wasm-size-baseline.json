@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "kind": "picoli-wasm-size-baseline",
+  "checkout_revision": "3be3759c0d33f339c4589f30cfb539c66a632d38",
+  "wasm_sha256": "29dfae74f957f1c0c7731bc0eb80b2b097b178f81ad39d7174f4a0964cc6f5ae",
+  "provenance": "Measured existing working web/pkg WASM at checkout 3be3759. Compiled-source revision is unverified; the binary has no embedded build provenance. This fixture contains sizes, not historical performance metrics.",
+  "cases": [
+    { "id": "photo-noise.png", "strength": 0, "input_sha256": "546b257647e4275bee8cc8c2779a5707713cf0f92f3bf3387bd15f3467112ebe", "input_bytes": 24708, "output_bytes": 24708, "format": "png", "width": 96, "height": 64 },
+    { "id": "photo-noise.png", "strength": 50, "input_sha256": "546b257647e4275bee8cc8c2779a5707713cf0f92f3bf3387bd15f3467112ebe", "input_bytes": 24708, "output_bytes": 6361, "format": "png", "width": 96, "height": 64 },
+    { "id": "photo-noise.png", "strength": 100, "input_sha256": "546b257647e4275bee8cc8c2779a5707713cf0f92f3bf3387bd15f3467112ebe", "input_bytes": 24708, "output_bytes": 2077, "format": "png", "width": 96, "height": 64 },
+    { "id": "gradient.png", "strength": 0, "input_sha256": "71b7157a75fe6238859104b31c3547823cb2bd57f087f41282752899d532b79a", "input_bytes": 24708, "output_bytes": 24708, "format": "png", "width": 96, "height": 64 },
+    { "id": "gradient.png", "strength": 50, "input_sha256": "71b7157a75fe6238859104b31c3547823cb2bd57f087f41282752899d532b79a", "input_bytes": 24708, "output_bytes": 371, "format": "png", "width": 96, "height": 64 },
+    { "id": "gradient.png", "strength": 100, "input_sha256": "71b7157a75fe6238859104b31c3547823cb2bd57f087f41282752899d532b79a", "input_bytes": 24708, "output_bytes": 371, "format": "png", "width": 96, "height": 64 },
+    { "id": "lines.png", "strength": 0, "input_sha256": "99d1c72279a9e9e12b0d5bd5645ea2cccc9eb348fc543ab2035d4dcb2569df1c", "input_bytes": 24708, "output_bytes": 24708, "format": "png", "width": 96, "height": 64 },
+    { "id": "lines.png", "strength": 50, "input_sha256": "99d1c72279a9e9e12b0d5bd5645ea2cccc9eb348fc543ab2035d4dcb2569df1c", "input_bytes": 24708, "output_bytes": 238, "format": "png", "width": 96, "height": 64 },
+    { "id": "lines.png", "strength": 100, "input_sha256": "99d1c72279a9e9e12b0d5bd5645ea2cccc9eb348fc543ab2035d4dcb2569df1c", "input_bytes": 24708, "output_bytes": 238, "format": "png", "width": 96, "height": 64 },
+    { "id": "alpha-flat.png", "strength": 0, "input_sha256": "4131f0ae7cb02d143b750a5efe0529bacb6fbeb69d32c340abdc70fdc84bcde7", "input_bytes": 24708, "output_bytes": 24708, "format": "png", "width": 96, "height": 64 },
+    { "id": "alpha-flat.png", "strength": 50, "input_sha256": "4131f0ae7cb02d143b750a5efe0529bacb6fbeb69d32c340abdc70fdc84bcde7", "input_bytes": 24708, "output_bytes": 156, "format": "png", "width": 96, "height": 64 },
+    { "id": "alpha-flat.png", "strength": 100, "input_sha256": "4131f0ae7cb02d143b750a5efe0529bacb6fbeb69d32c340abdc70fdc84bcde7", "input_bytes": 24708, "output_bytes": 156, "format": "png", "width": 96, "height": 64 },
+    { "id": "photo-noise.jpg", "strength": 0, "input_sha256": "cc3b8cd809b960c41aa803f83c849ec7ef830223d8e9586aad0e72320ee5473d", "input_bytes": 3927, "output_bytes": 3927, "format": "jpeg", "width": 96, "height": 64 },
+    { "id": "photo-noise.jpg", "strength": 50, "input_sha256": "cc3b8cd809b960c41aa803f83c849ec7ef830223d8e9586aad0e72320ee5473d", "input_bytes": 3927, "output_bytes": 2830, "format": "jpeg", "width": 96, "height": 64 },
+    { "id": "photo-noise.jpg", "strength": 100, "input_sha256": "cc3b8cd809b960c41aa803f83c849ec7ef830223d8e9586aad0e72320ee5473d", "input_bytes": 3927, "output_bytes": 1626, "format": "jpeg", "width": 96, "height": 64 }
+  ]
+}

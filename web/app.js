@@ -1,6 +1,7 @@
 import { inspectFile, formatBytes, formatDuration, savingsPercent, outputName, readableError } from './files.js';
 import { compressBatch } from './engine-client.js';
 import { createZip, downloadBlob } from './download.js';
+import { createQueueView, frameRenderer } from './queue-view.js';
 
 const $ = id => document.getElementById(id);
 const items = [];
@@ -9,7 +10,6 @@ let running = false;
 let currentAbort;
 let runToken = 0;
 let ingestionToken = 0;
-let stopRequested = false;
 let zoomed = false;
 let toastTimer;
 let packaging = false;
@@ -22,6 +22,7 @@ function toast(message) {
 }
 
 function release(item) {
+  item.removed = true;
   if (item.sourceUrl) URL.revokeObjectURL(item.sourceUrl);
   if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
 }
@@ -49,7 +50,77 @@ function iconButton(label, symbol, action) {
   return button;
 }
 
-function render() {
+function createFileRow(item) {
+  const node = element('div', 'file-row');
+  node.dataset.id = item.id;
+  const thumb = element('span', 'file-thumb');
+  const image = element('img', 'file-thumb-image');
+  image.alt = ''; image.loading = 'lazy'; image.decoding = 'async';
+  const placeholder = element('span', '', '—');
+  thumb.append(image, placeholder);
+  thumb.addEventListener('click', () => select(item.id));
+  image.addEventListener('error', () => {
+    if (item.removed) return;
+    item.previewFailed = true;
+    render();
+  });
+  const details = element('button', 'file-details');
+  details.type = 'button';
+  details.title = `预览 ${item.file.name}`;
+  details.addEventListener('click', () => select(item.id));
+  const title = element('span', 'file-title', item.file.name);
+  const subtitle = element('span', 'file-subtitle');
+  const error = element('span', 'file-error');
+  details.append(title, subtitle, error);
+  const download = iconButton(`下载 ${item.file.name}`, '↓', () => downloadBlob(item.blob, outputName(item.file.name, item.extension)));
+  const remove = iconButton(`移除 ${item.file.name}`, '×', () => {
+    if (item.status === 'running') return;
+    const index = items.indexOf(item);
+    if (index < 0) return;
+    release(item); items.splice(index, 1);
+    if (selectedId === item.id) { selectedId = items[0]?.id ?? null; zoomed = false; }
+    render();
+  });
+  const actions = element('div', 'file-actions');
+  actions.append(download, remove);
+  node.append(thumb, details, actions);
+  return { node, image, placeholder, details, subtitle, error, download, remove };
+}
+
+function updateFileRow(row, item, selected) {
+  row.node.classList.toggle('selected', selected);
+  row.details.setAttribute('aria-pressed', String(selected));
+  const showThumb = item.sourceUrl && !item.previewFailed;
+  row.image.hidden = !showThumb;
+  row.placeholder.hidden = Boolean(showThumb);
+  if (showThumb && row.image.getAttribute('src') !== item.sourceUrl) row.image.src = item.sourceUrl;
+  if (!showThumb) row.image.removeAttribute('src');
+  const subtitle = [element('span', '', formatBytes(item.file.size))];
+  if (item.blob) {
+    subtitle.push(element('span', 'arrow', '→'), element('span', 'file-result-size', formatBytes(item.blob.size)));
+    const saved = savingsPercent(item.file.size, item.blob.size);
+    subtitle.push(element('span', `file-outcome${saved === 0 ? ' unchanged' : ''}`, saved > 0 ? `−${saved.toFixed(1)}%` : '体积不变'));
+  } else if (item.status === 'running') {
+    subtitle.push(element('span', 'spinner'), element('span', '', item.phase === 'loading' ? '加载中' : '压缩中'));
+  } else {
+    const label = { ready: '等待处理', cancelled: '已停止', error: '未完成' }[item.status];
+    subtitle.push(element('span', item.status === 'error' ? 'file-outcome error' : '', label));
+  }
+  row.subtitle.replaceChildren(...subtitle);
+  row.error.hidden = !item.error;
+  row.error.textContent = item.error ? readableError(item.error) : '';
+  row.error.title = item.error || '';
+  row.download.disabled = !item.blob;
+  row.remove.disabled = item.status === 'running';
+}
+
+const queueView = createQueueView($('file-list'), {
+  createRow: createFileRow, updateRow: updateFileRow,
+  snapshot: (item, selected) => [selected, item.sourceUrl, item.previewFailed, item.status, item.phase, item.blob, item.error],
+});
+const render = frameRenderer(renderNow);
+
+function renderNow() {
   document.body.dataset.processing = String(running);
   $('file-count').textContent = String(items.length);
   $('empty-queue').hidden = items.length !== 0;
@@ -81,50 +152,7 @@ function render() {
     : items.some(item => item.status === 'cancelled') ? '已停止，可继续处理或清空队列'
     : items.length ? `${items.length} 张图片，等待处理` : '准备好，就开始。';
 
-  const rows = items.map(item => {
-    const row = element('div', `file-row${item.id === selectedId ? ' selected' : ''}`);
-    row.dataset.id = item.id;
-    const thumb = item.sourceUrl && !item.previewFailed ? element('img', 'file-thumb') : element('span', 'file-thumb', '—');
-    if (item.sourceUrl && !item.previewFailed) {
-      thumb.src = item.sourceUrl; thumb.alt = ''; thumb.loading = 'lazy';
-      thumb.addEventListener('click', () => select(item.id));
-    }
-    const details = element('button', 'file-details'); details.type = 'button';
-    details.title = `预览 ${item.file.name}`; details.setAttribute('aria-pressed', String(item.id === selectedId));
-    details.addEventListener('click', () => select(item.id));
-    details.append(element('span', 'file-title', item.file.name));
-    const subtitle = element('span', 'file-subtitle');
-    subtitle.append(element('span', '', formatBytes(item.file.size)));
-    if (item.blob) {
-      subtitle.append(element('span', 'arrow', '→'), element('span', 'file-result-size', formatBytes(item.blob.size)));
-      const savedPercent = savingsPercent(item.file.size, item.blob.size);
-      subtitle.append(element('span', `file-outcome${savedPercent === 0 ? ' unchanged' : ''}`, savedPercent > 0 ? `−${savedPercent.toFixed(1)}%` : '体积不变'));
-    } else if (item.status === 'running') {
-      subtitle.append(element('span', 'spinner'), element('span', '', item.phase === 'loading' ? '加载中' : '压缩中'));
-    } else {
-      const label = { ready: '等待处理', cancelled: '已停止', error: '未完成' }[item.status];
-      subtitle.append(element('span', item.status === 'error' ? 'file-outcome error' : '', label));
-    }
-    details.append(subtitle);
-    if (item.error) {
-      const error = element('span', 'file-error', readableError(item.error));
-      error.title = item.error; details.append(error);
-    }
-    const actions = element('div', 'file-actions');
-    const download = iconButton(`下载 ${item.file.name}`, '↓', () => downloadBlob(item.blob, outputName(item.file.name, item.extension)));
-    download.disabled = !item.blob;
-    const remove = iconButton(`移除 ${item.file.name}`, '×', () => {
-      const index = items.findIndex(value => value.id === item.id);
-      if (index < 0) return;
-      release(item); items.splice(index, 1);
-      if (selectedId === item.id) { selectedId = items[0]?.id ?? null; zoomed = false; }
-      render();
-    });
-    remove.disabled = item.status === 'running';
-    actions.append(download, remove); row.append(thumb, details, actions);
-    return row;
-  });
-  $('file-list').replaceChildren(...rows);
+  queueView.sync(items, selectedId);
   renderPreview();
 }
 
@@ -151,7 +179,7 @@ function renderPreview() {
   $('result-image').hidden = !item.blob;
   $('split-line').hidden = !item.blob;
   $('compare-controls').hidden = !item.blob;
-  $('preview-dimensions').textContent = item.dimensions ? `${item.dimensions.width} × ${item.dimensions.height} px` : item.previewFailed ? '浏览器无法预览' : '读取尺寸中';
+  $('preview-dimensions').textContent = item.dimensions ? `${item.dimensions.width} × ${item.dimensions.height} px` : item.previewFailed ? '浏览器无法预览' : '尺寸未知 · 将单张处理';
   $('zoom').textContent = zoomed ? '原尺寸 100%' : '适应窗口';
   $('zoom').setAttribute('aria-pressed', String(zoomed));
   $('zoom').disabled = !item.dimensions;
@@ -194,34 +222,24 @@ async function addFiles(files) {
     }
     items.push(item); added++;
     if (selectedId === null && item.sourceUrl) selectedId = item.id;
-    if (item.sourceUrl) {
-      const image = new Image();
-      image.onload = () => {
-        if (!items.includes(item)) return;
-        item.dimensions = { width: image.naturalWidth, height: image.naturalHeight };
-        renderPreview();
-      };
-      image.onerror = () => {
-        if (!items.includes(item)) return;
-        item.previewFailed = true;
-        render();
-      };
-      image.src = item.sourceUrl;
-    }
+    // Queue preflight uses headers; only visible lazy thumbnails and the selected
+    // comparison image decode pixels. Do not eagerly load every original here.
+    if (added % 16 === 0) render();
   }
   if (added) render();
   $('file-input').value = '';
 }
 
 async function start() {
-  if (running) { stopRequested = true; currentAbort?.abort(); return; }
+  if (running) { currentAbort?.abort(); return; }
   const strength = Number($('strength').value);
   let pending = items.filter(item => item.format && (item.status !== 'done' || item.usedStrength !== strength));
   if (!pending.length) pending = items.filter(item => item.format);
   if (!pending.length) return;
   const token = ++runToken;
-  stopRequested = false; running = true;
-  currentAbort = new AbortController();
+  running = true;
+  const abort = new AbortController();
+  currentAbort = abort;
   for (const item of pending) {
     if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
     item.blob = null; item.resultUrl = null; item.error = '';
@@ -230,20 +248,21 @@ async function start() {
   render();
   try {
     await compressBatch(pending, strength, {
-      signal: currentAbort.signal,
+      signal: abort.signal,
+      shouldProcess: item => token === runToken && !item.removed,
       onStart: item => {
-        if (token !== runToken || !items.includes(item)) return;
+        if (token !== runToken || item.removed) return;
         item.status = 'running';
         item.phase = 'loading';
         render();
       },
       onPhase: (item, phase) => {
-        if (token !== runToken || !items.includes(item)) return;
+        if (token !== runToken || item.removed) return;
         item.phase = phase;
         render();
       },
       onResult: (item, result) => {
-        if (token !== runToken || !items.includes(item)) return;
+        if (token !== runToken || item.removed) return;
         item.blob = new Blob([result.buffer], { type: item.mime });
         item.resultUrl = URL.createObjectURL(item.blob);
         item.milliseconds = result.milliseconds;
@@ -252,7 +271,7 @@ async function start() {
         render();
       },
       onError: (item, error) => {
-        if (token !== runToken || !items.includes(item)) return;
+        if (token !== runToken || item.removed) return;
         item.status = error.name === 'AbortError' ? 'cancelled' : 'error';
         item.error = error.name === 'AbortError' ? '' : error.message;
         render();
@@ -261,9 +280,28 @@ async function start() {
   } catch (error) {
     if (error.name !== 'AbortError' && token === runToken) toast(error.message);
   } finally {
-    if (token === runToken) { running = false; currentAbort = null; render(); }
+    if (token === runToken) {
+      if (abort.signal.aborted) {
+        for (const item of pending) if (item.status === 'ready') item.status = 'cancelled';
+      }
+      running = false; currentAbort = null; render();
+    }
   }
 }
+
+$('original-image').addEventListener('error', () => {
+  const item = items.find(value => value.id === selectedId);
+  if (!item || $('original-image').getAttribute('src') !== item.sourceUrl) return;
+  item.previewFailed = true;
+  render();
+});
+$('original-image').addEventListener('load', () => {
+  const image = $('original-image');
+  const item = items.find(value => value.id === selectedId);
+  if (!item || image.getAttribute('src') !== item.sourceUrl || item.dimensions) return;
+  item.dimensions = { width: image.naturalWidth, height: image.naturalHeight };
+  render();
+});
 
 $('drop-zone').addEventListener('click', () => $('file-input').click());
 $('file-input').addEventListener('change', event => { void addFiles(Array.from(event.target.files)); });
@@ -277,7 +315,7 @@ window.addEventListener('drop', event => {
 });
 $('start').addEventListener('click', () => { void start(); });
 $('clear').addEventListener('click', () => {
-  ++runToken; ++ingestionToken; stopRequested = true; currentAbort?.abort(); currentAbort = null; running = false;
+  ++runToken; ++ingestionToken; currentAbort?.abort(); currentAbort = null; running = false;
   items.forEach(release); items.length = 0; selectedId = null; zoomed = false; render();
 });
 function syncStrength() {

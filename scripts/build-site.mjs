@@ -12,6 +12,7 @@ const webFiles = [
   'index.html',
   'styles.css',
   'app.js',
+  'queue-view.js',
   'engine-client.js',
   'compress-worker.js',
   'files.js',

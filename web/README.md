@@ -53,6 +53,10 @@ export async function compress(file) {
 
 Demo 使用 `engine-client.js` 和 `compress-worker.js` 调用完整压缩接口，通过可转移的 `ArrayBuffer` 传递输入和输出。中小图复用 Worker，大图完成、内存调度需要回收空闲堆，或批次结束时销毁 Worker；清空队列也会释放预览 URL。页面显示真实的文件级状态，不显示虚构的百分比进度。实际压缩超过 3 分钟时会提示继续等待，而不是立即终止；单张压缩的最终超时上限为 15 分钟，加载阶段仍限制为 3 分钟，且可随时手动停止。
 
+`wasm-module.js` 在页面生命周期内按需获取并异步编译一次 WASM，缓存的是 `WebAssembly.Module`，不是运行实例或图片工作集。并发 Worker 和后续批次共用同一个加载 Promise；新 Worker 请求模块后，通过结构化克隆接收已编译模块，并在 Worker 内用 `initSync` 创建独立实例，不再自行请求 WASM 文件。取消单个任务不会中断其他 Worker 需要的公共模块加载；网络、编译或加载超时失败会清除缓存，允许重试。错误 MIME 或不支持流式编译时，从同一次响应读取字节后编译。
+
+大图和批次结束时仍销毁 Worker，释放各自的线性内存。因此重复压缩不再重复获取和显式编译 WASM 模块，但仍有创建 Worker、导入 JS 绑定和实例化的开销；刷新页面后会建立新的模块缓存。
+
 `worker.js` 保留为旧的基线编码协议示例，支持 `capabilities` 和 `baseline-encode`，不是 Demo 使用的压缩入口。
 
 ## Node 验证

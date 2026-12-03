@@ -1,13 +1,24 @@
-import init, { compress_experimental } from './pkg/picoli_wasm.js';
+import { initSync, compress_experimental } from './pkg/picoli_wasm.js';
 
 let initialized = false;
 let initPromise = null;
 let busy = false;
+let receiveModule;
 
 async function ensureInit() {
   if (initialized) return;
   if (!initPromise) {
-    initPromise = init().then(() => { initialized = true; }).catch(error => {
+    initPromise = new Promise((resolve, reject) => {
+      receiveModule = module => {
+        if (module instanceof WebAssembly.Module) resolve(module);
+        else reject(new Error('压缩器未收到有效的 WebAssembly 模块。'));
+      };
+      self.postMessage({ type: 'wasm-module-request' });
+    }).then(module => {
+      initSync({ module });
+      initialized = true;
+    }).catch(error => {
+      receiveModule = null;
       initPromise = null;
       throw error;
     });
@@ -18,6 +29,12 @@ async function ensureInit() {
 // Reuses the compiled WASM instance across small/medium files; callers
 // terminate the worker after large images or batch completion to reclaim heap.
 self.onmessage = async ({ data }) => {
+  if (data?.type === 'wasm-module') {
+    const receive = receiveModule;
+    receiveModule = null;
+    receive?.(data.module);
+    return;
+  }
   if (busy || data?.type !== 'compress' || !(data.input instanceof ArrayBuffer)) return;
   busy = true;
   try {

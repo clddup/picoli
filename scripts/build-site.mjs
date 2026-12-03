@@ -15,6 +15,7 @@ const webFiles = [
   'queue-view.js',
   'preview-dialog.js',
   'engine-client.js',
+  'wasm-module.js',
   'compress-worker.js',
   'files.js',
   'download.js',

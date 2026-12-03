@@ -1,4 +1,5 @@
 /** Run the shared Rust compressor off the main thread, with real cancellation. */
+import { getWasmModule } from './wasm-module.js';
 const DEFAULT_WORKER_FACTORY = () => new Worker(new URL('./compress-worker.js', import.meta.url), { type: 'module' });
 const RECYCLE_PIXELS = 4_000_000;
 const RECYCLE_BYTES = 4 * 1024 * 1024;
@@ -10,12 +11,13 @@ function normalizeMemoryOption(memoryMiB) {
   return memoryMiB === 'auto' ? undefined : memoryMiB;
 }
 
-function runOnWorker(worker, file, strength, requestedMemoryMiB, { signal, onPhase = () => {}, timeout = 900000, slowAfter = 180000, terminateOnFinish = true } = {}) {
+function runOnWorker(worker, file, strength, requestedMemoryMiB, { signal, onPhase = () => {}, moduleLoader = getWasmModule, timeout = 900000, slowAfter = 180000, terminateOnFinish = true } = {}) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer;
     let slowTimer;
     let compressing = false;
+    let moduleRequested = false;
     const clearHandlers = () => {
       const noop = () => {};
       worker.onmessage = noop;
@@ -59,7 +61,18 @@ function runOnWorker(worker, file, strength, requestedMemoryMiB, { signal, onPha
       worker.onmessage = ({ data }) => {
         if (settled) return;
         try {
-          if (data?.type === 'phase') {
+          if (data?.type === 'wasm-module-request') {
+            if (!moduleRequested) {
+              moduleRequested = true;
+              Promise.resolve().then(() => {
+                if (!settled) return moduleLoader();
+              }).then(module => {
+                // WebAssembly.Module is structured-cloned, not transferred. Its
+                // compiled code survives worker recycling; each heap stays local.
+                if (!settled) worker.postMessage({ type: 'wasm-module', module });
+              }).catch(error => finish(error, null, true));
+            }
+          } else if (data?.type === 'phase') {
             if (data.phase === 'compressing' && !compressing) {
               compressing = true;
               armTimer();
@@ -89,7 +102,7 @@ function runOnWorker(worker, file, strength, requestedMemoryMiB, { signal, onPha
   });
 }
 
-export function compressFile(file, strength, { signal, memoryMiB, onPhase = () => {}, workerFactory = DEFAULT_WORKER_FACTORY, timeout = 900000, slowAfter = 180000 } = {}) {
+export function compressFile(file, strength, { signal, memoryMiB, onPhase = () => {}, workerFactory = DEFAULT_WORKER_FACTORY, moduleLoader = getWasmModule, timeout = 900000, slowAfter = 180000 } = {}) {
   if (signal?.aborted) return Promise.reject(new DOMException('已停止压缩。', 'AbortError'));
   let requestedMemoryMiB;
   try {
@@ -106,6 +119,7 @@ export function compressFile(file, strength, { signal, memoryMiB, onPhase = () =
   return runOnWorker(worker, file, strength, requestedMemoryMiB, {
     signal,
     onPhase,
+    moduleLoader,
     timeout,
     slowAfter,
     terminateOnFinish: true,
@@ -168,6 +182,7 @@ export async function compressBatch(entries, strength, {
   memoryBudgetBytes = defaultBatchMemoryBytes(),
   shouldProcess = () => true,
   workerFactory = DEFAULT_WORKER_FACTORY,
+  moduleLoader = getWasmModule,
   timeout = 900000,
   slowAfter = 180000,
   onStart = () => {},
@@ -271,7 +286,7 @@ export async function compressBatch(entries, strength, {
             reserved = record.memoryBytes;
             activeBytes += reserved;
             result = await runOnWorker(record.worker, task.entry.file, strength, requestedMemoryMiB, {
-              signal: controller.signal, timeout, slowAfter, terminateOnFinish: false,
+              signal: controller.signal, moduleLoader, timeout, slowAfter, terminateOnFinish: false,
               onPhase: phase => onPhase(task.entry, phase),
             });
           } catch (error) {

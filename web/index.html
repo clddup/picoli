@@ -66,12 +66,14 @@
           <span id="preview-state" class="preview-state">AWAITING INPUT</span>
           <h3>图像对比视窗</h3><p>选中队列里的图片，在这里对比原图与压缩结果。</p>
         </div>
+        <div id="preview-home">
         <div id="preview-content" hidden>
-          <div class="preview-toolbar"><span id="preview-name"></span><button id="zoom" class="small-button" type="button" aria-pressed="false">适应窗口</button></div>
+          <div class="preview-toolbar"><span id="preview-name"></span><div class="preview-toolbar-actions"><button id="zoom" class="small-button" type="button">100% 原尺寸</button><button id="expand-preview" class="small-button expand-preview" type="button" aria-haspopup="dialog" aria-controls="preview-dialog" aria-expanded="false"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M7 3H3v4m10-4h4v4M3 13v4h4m10-4v4h-4"></path></svg>放大对比</button></div></div>
           <div id="preview-scroller" class="preview-scroller checkerboard"><div id="comparison" class="comparison"><img id="original-image" alt="原图"><img id="result-image" class="result-image" alt="压缩结果" hidden><div id="split-line" class="split-line" hidden><span aria-hidden="true">↔</span></div></div></div>
           <div id="compare-controls" class="compare-controls" hidden><div class="compare-labels"><span>压缩后</span><span>原图</span></div><input id="compare" type="range" min="0" max="100" value="50" aria-label="调整原图与压缩结果的分界位置"></div>
           <div class="preview-options"><div class="background-picker" role="group" aria-label="透明图片预览背景"><button class="background-swatch swatch-checker" data-background="checkerboard" aria-label="棋盘格背景" aria-pressed="true"></button><button class="background-swatch swatch-light" data-background="light" aria-label="白色背景" aria-pressed="false"></button><button class="background-swatch swatch-dark" data-background="dark" aria-label="深色背景" aria-pressed="false"></button></div><span id="preview-dimensions"></span></div>
           <div id="result-info" class="result-info"><span>压缩后可拖动分界，查看差异。</span></div>
+        </div>
         </div>
         <div class="preview-footnote"><span aria-hidden="true">⌗</span> 保持原格式、原尺寸；透明 PNG 保留 Alpha。</div>
       </aside>
@@ -80,6 +82,10 @@
     <p class="development-note">开发预览版。压缩可能改变颜色和细节；不支持的图片会说明原因，无法进一步减小时保留原文件。</p>
   </main>
   <footer><span class="footer-brand">PICOLI <span>/ LOCAL IMAGE COMPRESSION</span></span><div><a id="version-link" href="https://github.com/clddup/picoli" target="_blank" rel="noopener noreferrer">开发版本</a><span class="footer-separator">/</span><a href="./LICENSE">GPL-3.0</a><a href="./THIRD-PARTY-NOTICES.md">第三方来源</a><a href="./third-party-licenses.txt">许可全文</a></div></footer>
+  <dialog id="preview-dialog" class="preview-dialog" aria-labelledby="preview-dialog-title" aria-describedby="preview-dialog-hint">
+    <div class="preview-dialog-heading"><div><span class="dialog-eyebrow">DETAIL VIEW</span><h2 id="preview-dialog-title">放大对比</h2><p id="preview-dialog-hint">拖动分界线对比 · 切换原尺寸查看细节</p></div><button id="close-preview" class="small-button close-preview" type="button" aria-label="关闭放大对比" autofocus><span class="close-shortcut" aria-hidden="true">Esc</span>关闭<span aria-hidden="true">×</span></button></div>
+    <div id="preview-dialog-body" class="preview-dialog-body"></div>
+  </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <noscript>Picoli 需要启用 JavaScript 和 WebAssembly 才能在浏览器中压缩图片。</noscript>
 </body>

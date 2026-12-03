@@ -2,6 +2,7 @@ import { inspectFile, formatBytes, formatDuration, savingsPercent, outputName, r
 import { compressBatch } from './engine-client.js';
 import { createZip, downloadBlob } from './download.js';
 import { createQueueView, frameRenderer } from './queue-view.js';
+import { createPreviewDialog } from './preview-dialog.js';
 
 const $ = id => document.getElementById(id);
 const items = [];
@@ -119,6 +120,12 @@ const queueView = createQueueView($('file-list'), {
   snapshot: (item, selected) => [selected, item.sourceUrl, item.previewFailed, item.status, item.phase, item.blob, item.error],
 });
 const render = frameRenderer(renderNow);
+const previewDialog = createPreviewDialog({
+  dialog: $('preview-dialog'), content: $('preview-content'), home: $('preview-home'),
+  body: $('preview-dialog-body'), trigger: $('expand-preview'), closeButton: $('close-preview'),
+  root: document.documentElement, fallbackFocus: $('drop-zone'),
+  onOpen: () => { zoomed = false; renderPreview(); },
+});
 
 function renderNow() {
   document.body.dataset.processing = String(running);
@@ -167,7 +174,9 @@ function renderPreview() {
   $('preview-empty').hidden = visible;
   $('preview-content').hidden = !visible;
   $('preview-format').textContent = item?.format ?? '预览';
+  $('expand-preview').disabled = !visible;
   if (!visible) {
+    previewDialog.close();
     $('original-image').removeAttribute('src'); $('result-image').removeAttribute('src');
     return;
   }
@@ -180,8 +189,9 @@ function renderPreview() {
   $('split-line').hidden = !item.blob;
   $('compare-controls').hidden = !item.blob;
   $('preview-dimensions').textContent = item.dimensions ? `${item.dimensions.width} × ${item.dimensions.height} px` : item.previewFailed ? '浏览器无法预览' : '尺寸未知 · 将单张处理';
-  $('zoom').textContent = zoomed ? '原尺寸 100%' : '适应窗口';
-  $('zoom').setAttribute('aria-pressed', String(zoomed));
+  $('zoom').textContent = zoomed ? '适应窗口' : '100% 原尺寸';
+  $('zoom').title = zoomed ? '适应窗口查看整图' : '按原尺寸 100% 查看细节';
+  $('zoom').setAttribute('aria-label', $('zoom').title);
   $('zoom').disabled = !item.dimensions;
   $('comparison').style.width = zoomed && item.dimensions ? `${item.dimensions.width}px` : '100%';
   $('comparison').style.height = zoomed && item.dimensions ? `${item.dimensions.height}px` : '100%';

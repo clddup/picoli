@@ -236,8 +236,8 @@ fn run_png_palette_job(
     };
     let mut best_trial = base_trial;
     if palette.len() > 1 {
-        // Higher coherence monotonically shrinks PNG size while increasing color
-        // error, so binary-search the largest accepted coherence (2-3 probes).
+        // Bounded coarse search: final size and quality need not be monotone.
+        // Do not add a second search after the selected candidate is finished.
         const GRID: [u32; 6] = [64, 256, 1024, 2048, 4096, 8192];
         let mut low = 0usize;
         let mut high = GRID.len();
@@ -648,7 +648,8 @@ pub fn refine_png_deflate_candidates(
     crate::png_deflate::refine(source, reference, analysis, candidates, strength)
 }
 
-/// Fast adaptive libdeflate PNG recompression (level 7 for large images, level 9 otherwise).
+/// Adaptive libdeflate PNG recompression (level 12 for small filtered payloads,
+/// level 10 otherwise), preserving the selected pixels exactly.
 pub fn refine_png_deflate_fast(
     source: &[u8],
     reference: &Reference,
@@ -657,6 +658,26 @@ pub fn refine_png_deflate_fast(
     strength: Strength,
 ) -> Result<(), Error> {
     crate::png_deflate::refine_fast(source, reference, analysis, candidates, strength)
+}
+
+/// Shared native/WASM PNG finishing with the existing single-winner stage order.
+/// No second palette search or extra pass over a losing candidate is performed.
+pub fn finish_png_candidates(
+    source: &[u8],
+    reference: &Reference,
+    analysis: &Analysis,
+    candidates: &mut Vec<Candidate>,
+    strength: Strength,
+) -> Result<(), Error> {
+    if strength.percent() == 0 || reference.source_format != "png" {
+        return Ok(());
+    }
+    refine_png_candidates(source, candidates, strength)?;
+    let pixels = u64::from(reference.pixels.width()) * u64::from(reference.pixels.height());
+    if pixels <= 300_000 {
+        refine_png_rate_candidates(source, reference, analysis, candidates, strength)?;
+    }
+    refine_png_deflate_fast(source, reference, analysis, candidates, strength)
 }
 
 /// Preserve input format and fall back to the original rather than lower quality
@@ -799,11 +820,7 @@ pub fn compress_with_budget(
             refine_jpeg_chroma_fast(source, &reference, &analysis, &mut candidates, strength)?;
         }
     } else {
-        refine_png_candidates(source, &mut candidates, strength)?;
-        if pixels <= 300_000 {
-            refine_png_rate_candidates(source, &reference, &analysis, &mut candidates, strength)?;
-        }
-        refine_png_deflate_fast(source, &reference, &analysis, &mut candidates, strength)?;
+        finish_png_candidates(source, &reference, &analysis, &mut candidates, strength)?;
     }
     let winner = best(candidates.iter(), strength)
         .ok_or(Error::Encoding("no quality-safe candidate".into()))?;
@@ -885,6 +902,9 @@ pub fn preserve_png_density(source: &[u8], candidate: &mut Candidate) -> Result<
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod ratio_tests;
 
 #[cfg(test)]
 mod tests {

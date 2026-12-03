@@ -98,17 +98,7 @@ pub(super) fn run(args: Args) -> Result<(), Box<dyn Error>> {
             )?;
         }
     } else {
-        quality::refine_png_candidates(&source, &mut results, strength)?;
-        if pixels <= 300_000 {
-            quality::refine_png_rate_candidates(
-                &source,
-                &reference,
-                &analysis,
-                &mut results,
-                strength,
-            )?;
-        }
-        quality::refine_png_deflate_fast(&source, &reference, &analysis, &mut results, strength)?;
+        quality::finish_png_candidates(&source, &reference, &analysis, &mut results, strength)?;
     }
     let extension = if reference.source_format == "jpeg" {
         "jpg"

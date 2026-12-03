@@ -82,3 +82,49 @@ The harness times only the synchronous `compress_experimental` call, including i
 Node/V8, CPU model and count, OS, architecture, total machine memory, and repetition settings make the environment visible. The comparison warns if these environment or repetition settings differ, but it still applies an explicitly requested timing threshold. CPU power state, background load, JIT, garbage collection, thermal changes, and case order can affect timings even after warming.
 
 The reported final linear-memory size is not peak RSS, available memory, or a memory-safety benchmark. These small fixtures do not measure production throughput, large-image memory behavior, browser responsiveness, or concurrent worker scheduling. Use representative separately managed public corpora and real-browser measurements for those questions.
+
+## Diagnose search and finishing losses locally
+
+The native `ratio_probe` example reads only the image paths you supply and writes JSON lines to stdout. Production mode times the complete core call, then independently decodes and scores its output outside the timer. It checks the requested quality limits, format, dimensions, transparency, zero-strength passthrough, and output size.
+
+```sh
+cargo run --locked --release -p picoli-cli --example ratio_probe -- \
+  production 50 /path/to/image.png
+
+cargo run --locked --release -p picoli-cli --example ratio_probe -- \
+  profiles 50 /path/to/image.png
+
+# Decode and score an actual output file, including a result produced by WASM.
+cargo run --locked --release -p picoli-cli --example ratio_probe -- \
+  verify 50 /path/to/image.png /path/to/compressed.png
+```
+
+The PNG-only `profiles` mode finishes every existing palette/lossless/predictive job separately, instead of rejecting a job based on its intermediate size relative to the input. It uses the current fast finishers and each job's current mapping policy. It is an expanded-candidate diagnostic, not an exhaustive oracle, the old compressor, or a fair timing comparison with production: it repeats histogram construction and finishing work.
+
+Production PNG finishing is shared by the CLI and WASM core and retains the existing single-winner stage order: palette reorder, the existing small-image rate pass, then adaptive libdeflate packing. It does not add a second palette/coherence search or retry a losing candidate after finishing. Those experiments reduced size but significantly increased runtime and are not enabled. Retained mapping optimizations must match the existing indices and scores, including tie-breaking and early rejection, rather than weaken quality checks. Validate both actual decoded outputs and controlled before/after runtime; a smaller file does not justify a noticeable slowdown.
+
+Opt-in ignored tests inspect the complete palette/coherence grid, predictive steps, or exact-pixel DEFLATE level tradeoffs. They require local paths and do not run in ordinary CI. The palette-grid test verifies actual decoded quality and transparency; timings include diagnostic verification overhead and must not be presented as production timings.
+
+```sh
+PICOLI_RATIO_INPUT=/path/to/image.png PICOLI_RATIO_STRENGTH=50 \
+  PICOLI_RATIO_COLORS=256,128 \
+  cargo test --locked --release -p picoli-core \
+  quality::ratio_tests::inspect_palette_grid -- --ignored --nocapture
+
+# Probe finer gaps without re-running every coarse point or mapping mode.
+PICOLI_RATIO_INPUT=/path/to/image.png PICOLI_RATIO_STRENGTH=95 \
+  PICOLI_RATIO_COLORS=12 PICOLI_RATIO_MAPPING=approx \
+  PICOLI_RATIO_COHERENCES=4608,5120,6144,7168 \
+  cargo test --locked --release -p picoli-core \
+  quality::ratio_tests::inspect_palette_grid -- --ignored --nocapture
+
+PICOLI_RATIO_INPUT=/path/to/image.png PICOLI_RATIO_STRENGTH=50 \
+  cargo test --locked --release -p picoli-core \
+  quality::ratio_tests::inspect_predictive_steps -- --ignored --nocapture
+
+PICOLI_RATIO_INPUT=/path/to/image.png PICOLI_RATIO_STRENGTH=50 \
+  cargo test --locked --release -p picoli-core \
+  quality::ratio_tests::compare_packing_levels -- --ignored --nocapture
+```
+
+Keep representative inputs, private filenames, and generated reports outside tracked source (for example, in ignored `samples/` and `output/`). Preserve the baseline binary and input hashes before making codec changes. Run before/after timing measurements serially on the same machine, without overlapping builds or other benchmarks; overlapping diagnostic jobs are useful for byte comparisons, not trustworthy speed comparisons.

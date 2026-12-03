@@ -289,6 +289,12 @@ impl<'a> Mapper<'a> {
         if cached.0 == key {
             return cached.1;
         }
+        let nearest = self.nearest_uncached(value, mask);
+        self.nearest_cache[slot] = (key, nearest);
+        nearest
+    }
+
+    fn nearest_uncached(&self, value: [i32; 3], mask: [u64; 4]) -> u8 {
         let mut best = (u64::MAX, 0u8);
         for (word, mut bits) in mask.into_iter().enumerate() {
             while bits != 0 {
@@ -298,7 +304,6 @@ impl<'a> Mapper<'a> {
                 best = best.min((distance(self.values[usize::from(index)], value), index));
             }
         }
-        self.nearest_cache[slot] = (key, best.1);
         best.1
     }
 
@@ -341,22 +346,35 @@ impl<'a> Mapper<'a> {
     ) -> Option<(Vec<u8>, crate::analysis::Score)> {
         debug_assert!(reference.alpha.is_none());
         let mut scorer = context.start();
-        if let Some(nearest) = nearest_indices {
-            // Fast 3-candidate path for opaque coherence > 0: the winner among
-            // (mask_i U {left, up}) can only be nearest[i], left, or up.
+        if nearest_indices.is_some() || self.two_nearest.is_empty() {
+            // The exact opaque winner among (mask_i U {left, up}) can only be
+            // nearest[i], left, or up. Find nearest on demand when there is no
+            // reusable zero-coherence map; don't rebuild a merged bitmask per pixel.
             let width = reference.pixels.width() as usize;
             let height = reference.pixels.height() as usize;
             let len = analysis.colors.len();
             let mut indices = Vec::with_capacity((width * 16).min(len));
             let coh = u64::from(coherence);
-            let values = &self.values;
             let weights = &analysis.weights;
             let mut i = 0usize;
             for y in 0..height {
                 let has_up = y > 0;
                 for x in 0..width {
                     let has_left = x > 0;
-                    let n = nearest[i];
+                    let n = if let Some(nearest) = nearest_indices {
+                        nearest[i]
+                    } else {
+                        let rgb = reference.pixels.as_raw();
+                        let pixel = [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]];
+                        let mask = self.masks[key(pixel)];
+                        let value = analysis.colors.at(i);
+                        if self.nearest_cache.is_empty() {
+                            self.nearest_uncached(value, mask)
+                        } else {
+                            self.nearest(pixel, value, mask)
+                        }
+                    };
+                    let values = &self.values;
                     let left = if has_left { indices[i - 1] } else { n };
                     let up = if has_up { indices[i - width] } else { n };
                     let chosen = if n == left && n == up {
@@ -1169,6 +1187,51 @@ mod mapping_tests {
     }
 
     #[test]
+    fn on_demand_exact_mapping_preserves_ties_and_single_axis_boundaries() {
+        let palette = [[0; 3], [128; 3], [128; 3], [255; 3]];
+        for (width, height) in [(1, 1), (1, 19), (37, 1), (37, 19)] {
+            let reference = Reference {
+                pixels: RgbImage::from_fn(width, height, |x, y| {
+                    image::Rgb([[0; 3], [127; 3], [129; 3], [255; 3]][((x + y) % 4) as usize])
+                }),
+                alpha: None,
+                source_format: "png",
+                jpeg_metadata: Default::default(),
+            };
+            let analysis = Analysis::new(&reference.pixels).unwrap();
+            let context = crate::analysis::opaque::OpaqueContext::new(
+                &analysis,
+                crate::quality::Limits {
+                    pixel: 1e12,
+                    edge: 1e12,
+                    tile: 1e12,
+                },
+            )
+            .unwrap();
+            for coherence in [0, 64, 384, 8192] {
+                let (expected, _) =
+                    Mapper::new(&reference, &palette, true).map(&reference, &analysis, coherence);
+                for cached in [false, true] {
+                    let mut mapper = Mapper::new(&reference, &palette, true);
+                    mapper.nearest_cache = if cached {
+                        vec![(u32::MAX, 0); 65536]
+                    } else {
+                        Vec::new()
+                    };
+                    let (actual, _) = mapper
+                        .map_scored_indices(&reference, &analysis, coherence, None, &context)
+                        .unwrap();
+                    assert_eq!(actual, expected);
+                    assert!(
+                        !actual.contains(&2),
+                        "duplicate color must lose the index tie"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scored_indices_with_reused_nearest_match_full_map_and_score() {
         let reference = Reference {
             pixels: RgbImage::from_fn(37, 19, |x, y| image::Rgb(random_rgb(x + y * 37))),
@@ -1230,6 +1293,42 @@ mod mapping_tests {
                     actual_score.worst_tile_error.to_bits(),
                     expected_score.worst_tile_error.to_bits()
                 );
+
+                // On-demand nearest must match the original full mask search,
+                // with and without the RGB cache, including streaming rejection.
+                for cached in [false, true] {
+                    let mut direct = Mapper::new(&reference, &palette, true);
+                    direct.nearest_cache = if cached {
+                        vec![(u32::MAX, 0); 65536]
+                    } else {
+                        Vec::new()
+                    };
+                    let (direct_indices, direct_score) = direct
+                        .map_scored_indices(&reference, &analysis, coherence, None, &high_ctx)
+                        .unwrap();
+                    assert_eq!(direct_indices, expected_indices);
+                    assert_eq!(
+                        direct_score.weighted_pixel_error.to_bits(),
+                        expected_score.weighted_pixel_error.to_bits()
+                    );
+                    assert_eq!(
+                        direct_score.weighted_edge_error.to_bits(),
+                        expected_score.weighted_edge_error.to_bits()
+                    );
+                    assert_eq!(
+                        direct_score.worst_tile_error.to_bits(),
+                        expected_score.worst_tile_error.to_bits()
+                    );
+                    assert_eq!(
+                        direct
+                            .map_scored_indices(&reference, &analysis, coherence, None, &strict_ctx)
+                            .is_some(),
+                        analysis
+                            .score_with_limits(&expected_rgb, strict_limits)
+                            .unwrap()
+                            .is_some()
+                    );
+                }
 
                 let strict_actual = Mapper::new(&reference, &palette, true)
                     .map_scored_indices(

@@ -1,0 +1,5 @@
+# Keep local checks and release WASM builds on the same validated toolchain.
+[toolchain]
+channel = "1.94.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

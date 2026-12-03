@@ -22,13 +22,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Install Rust checks
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Install pinned Rust checks
+        run: rustup show active-toolchain
       - name: Check core formatting, lint and tests
         run: |
-          cargo +stable fmt --all -- --check
-          cargo +stable clippy --locked --workspace --all-targets -- -D warnings
-          cargo +stable test --locked --workspace
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
 
   build:
     needs: check
@@ -46,8 +46,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y clang llvm binaryen
-          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
-          rustup default stable
+          # rust-toolchain.toml pins the same compiler used by the check job.
+          rustup show active-toolchain
+          rustup target add wasm32-unknown-unknown
       - name: Record compiler version
         id: compiler
         run: echo "version=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"

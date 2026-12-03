@@ -62,6 +62,12 @@ fn map_impl(
     let mut dst_raw = vec![0u8; src_raw.len()];
     let step_i16 = i16::from(step);
     let half_step = step_i16 / 2;
+    // Every reconstructed neighbor is an 8-bit sample. Compute the exact signed
+    // residual mapping once instead of dividing for each image channel.
+    let quantized_residual: [i16; 511] = core::array::from_fn(|index| {
+        let residual = index as i16 - 255;
+        residual.signum() * ((residual.abs() + half_step) / step_i16) * step_i16
+    });
 
     for y in 0..height {
         let row_off = y * stride;
@@ -83,7 +89,7 @@ fn map_impl(
                     if x == 0 {
                         for c in 0..3 {
                             let residual = i16::from(src_raw[px + c]);
-                            let quantized = ((residual + half_step) / step_i16) * step_i16;
+                            let quantized = quantized_residual[(residual + 255) as usize];
                             let v = quantized.clamp(0, 255) as u8;
                             dst_raw[px + c] = v;
                             out[c] = v;
@@ -92,9 +98,7 @@ fn map_impl(
                         for c in 0..3 {
                             let predicted = i16::from(dst_raw[px - 3 + c]);
                             let residual = i16::from(src_raw[px + c]) - predicted;
-                            let quantized = residual.signum()
-                                * ((residual.abs() + half_step) / step_i16)
-                                * step_i16;
+                            let quantized = quantized_residual[(residual + 255) as usize];
                             let v = (predicted + quantized).clamp(0, 255) as u8;
                             dst_raw[px + c] = v;
                             out[c] = v;
@@ -104,9 +108,7 @@ fn map_impl(
                     for c in 0..3 {
                         let predicted = i16::from(dst_raw[prev_off + c]);
                         let residual = i16::from(src_raw[px + c]) - predicted;
-                        let quantized = residual.signum()
-                            * ((residual.abs() + half_step) / step_i16)
-                            * step_i16;
+                        let quantized = quantized_residual[(residual + 255) as usize];
                         let v = (predicted + quantized).clamp(0, 255) as u8;
                         dst_raw[px + c] = v;
                         out[c] = v;
@@ -118,9 +120,7 @@ fn map_impl(
                         let upper_left = dst_raw[prev_off + (x - 1) * 3 + c];
                         let predicted = paeth(left, up, upper_left);
                         let residual = i16::from(src_raw[px + c]) - predicted;
-                        let quantized = residual.signum()
-                            * ((residual.abs() + half_step) / step_i16)
-                            * step_i16;
+                        let quantized = quantized_residual[(residual + 255) as usize];
                         let v = (predicted + quantized).clamp(0, 255) as u8;
                         dst_raw[px + c] = v;
                         out[c] = v;
@@ -250,6 +250,151 @@ pub(crate) fn search_bounded_with_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Frozen pre-lookup implementation: keep the original rounding, edge and
+    // rejection behavior as an independent test oracle, not a production path.
+    fn map_impl_original(
+        reference: &Reference,
+        step: u8,
+        mut accept: impl FnMut(usize, [u8; 3]) -> bool,
+    ) -> Result<Option<RgbImage>, Error> {
+        if !(1..=16).contains(&step) {
+            return Err(Error::Argument("predictive step must be 1..=16"));
+        }
+        if reference
+            .alpha
+            .as_ref()
+            .is_some_and(|a| a.dimensions() != reference.pixels.dimensions())
+        {
+            return Err(Error::Argument("alpha dimensions differ from RGB"));
+        }
+        let source = &reference.pixels;
+        let width = source.width() as usize;
+        let height = source.height() as usize;
+        let stride = width * 3;
+        let src_raw = source.as_raw();
+        let alpha_raw = reference.alpha.as_ref().map(|a| a.as_raw().as_slice());
+        let mut dst_raw = vec![0u8; src_raw.len()];
+        let step_i16 = i16::from(step);
+        let half_step = step_i16 / 2;
+
+        for y in 0..height {
+            let row_off = y * stride;
+            let prev_off = row_off.saturating_sub(stride);
+            for x in 0..width {
+                let p_idx = y * width + x;
+                let px = row_off + x * 3;
+                let rgb = if alpha_raw.is_some_and(|a| a[p_idx] == 0) {
+                    let r = src_raw[px];
+                    let g = src_raw[px + 1];
+                    let b = src_raw[px + 2];
+                    dst_raw[px] = r;
+                    dst_raw[px + 1] = g;
+                    dst_raw[px + 2] = b;
+                    [r, g, b]
+                } else {
+                    let mut out = [0u8; 3];
+                    if y == 0 {
+                        if x == 0 {
+                            for c in 0..3 {
+                                let residual = i16::from(src_raw[px + c]);
+                                let quantized = ((residual + half_step) / step_i16) * step_i16;
+                                let v = quantized.clamp(0, 255) as u8;
+                                dst_raw[px + c] = v;
+                                out[c] = v;
+                            }
+                        } else {
+                            for c in 0..3 {
+                                let predicted = i16::from(dst_raw[px - 3 + c]);
+                                let residual = i16::from(src_raw[px + c]) - predicted;
+                                let quantized = residual.signum()
+                                    * ((residual.abs() + half_step) / step_i16)
+                                    * step_i16;
+                                let v = (predicted + quantized).clamp(0, 255) as u8;
+                                dst_raw[px + c] = v;
+                                out[c] = v;
+                            }
+                        }
+                    } else if x == 0 {
+                        for c in 0..3 {
+                            let predicted = i16::from(dst_raw[prev_off + c]);
+                            let residual = i16::from(src_raw[px + c]) - predicted;
+                            let quantized = residual.signum()
+                                * ((residual.abs() + half_step) / step_i16)
+                                * step_i16;
+                            let v = (predicted + quantized).clamp(0, 255) as u8;
+                            dst_raw[px + c] = v;
+                            out[c] = v;
+                        }
+                    } else {
+                        for c in 0..3 {
+                            let left = dst_raw[px - 3 + c];
+                            let up = dst_raw[prev_off + x * 3 + c];
+                            let upper_left = dst_raw[prev_off + (x - 1) * 3 + c];
+                            let predicted = paeth(left, up, upper_left);
+                            let residual = i16::from(src_raw[px + c]) - predicted;
+                            let quantized = residual.signum()
+                                * ((residual.abs() + half_step) / step_i16)
+                                * step_i16;
+                            let v = (predicted + quantized).clamp(0, 255) as u8;
+                            dst_raw[px + c] = v;
+                            out[c] = v;
+                        }
+                    }
+                    out
+                };
+                if !accept(p_idx, rgb) {
+                    return Ok(None);
+                }
+            }
+        }
+        let image = RgbImage::from_raw(source.width(), source.height(), dst_raw)
+            .ok_or(Error::Encoding("predictive RGB buffer mismatch".into()))?;
+        Ok(Some(image))
+    }
+
+    #[test]
+    fn lookup_matches_original_mapping_and_rejection_for_every_step() {
+        for (width, height) in [(1, 1), (37, 1), (1, 29), (37, 29)] {
+            for alpha in [false, true] {
+                let reference = Reference {
+                    pixels: RgbImage::from_fn(width, height, |x, y| {
+                        let mut n = (x + y * width)
+                            .wrapping_mul(747796405)
+                            .wrapping_add(2891336453);
+                        n ^= n >> 16;
+                        image::Rgb([n as u8, (n >> 8) as u8, (n >> 16) as u8])
+                    }),
+                    alpha: alpha.then(|| {
+                        image::GrayImage::from_fn(width, height, |x, y| {
+                            image::Luma([if (x + y) % 3 == 0 { 0 } else { 128 }])
+                        })
+                    }),
+                    source_format: "png",
+                    jpeg_metadata: Default::default(),
+                };
+                for step in 1..=16 {
+                    for stop in [0, (width * height / 2) as usize, (width * height) as usize] {
+                        let mut before = Vec::new();
+                        let mut after = Vec::new();
+                        let a = map_impl_original(&reference, step, |i, rgb| {
+                            before.push((i, rgb));
+                            i < stop
+                        })
+                        .unwrap();
+                        let b = map_impl(&reference, step, |i, rgb| {
+                            after.push((i, rgb));
+                            i < stop
+                        })
+                        .unwrap();
+                        assert_eq!(a, b, "step={step} alpha={alpha} {width}x{height}");
+                        assert_eq!(before, after);
+                    }
+                }
+            }
+        }
+    }
+
     use crate::quality::{self, Strength};
 
     fn reference() -> Reference {

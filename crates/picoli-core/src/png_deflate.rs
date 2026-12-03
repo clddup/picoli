@@ -45,7 +45,7 @@ fn parse(input: &[u8]) -> Result<Option<Png>, Error> {
         }
         supported &= matches!(
             &kind,
-            b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND" | b"pHYs"
+            b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND" | b"pHYs" | b"sRGB"
         );
         if &kind == b"IDAT" {
             idat.extend_from_slice(&input[pos + 8..end - 4]);

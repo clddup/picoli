@@ -1,0 +1,110 @@
+name: Picoli site
+
+on:
+  push:
+    branches: [site]
+  pull_request:
+    branches: [site]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: picoli-site-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+
+  source:
+    if: github.ref == 'refs/heads/site' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      core_sha: ${{ steps.pin.outputs.core_sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Read immutable core dependency
+        id: pin
+        run: |
+          core_sha=$(node -e 'const p=require("./core-ref.json");if(!/^[a-f0-9]{40}$/.test(p.coreSha)||p.recipe!=="v1")process.exit(1);process.stdout.write(p.coreSha)')
+          printf 'core_sha=%s\n' "$core_sha" >> "$GITHUB_OUTPUT"
+
+  wasm:
+    needs: source
+    permissions:
+      contents: read
+      actions: read
+    uses: clddup/picoli/.github/workflows/wasm-package.yml@main
+    with:
+      core_ref: ${{ needs.source.outputs.core_sha }}
+      build_recipe: v1
+
+  build:
+    needs: [check, wasm]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ${{ needs.wasm.outputs.artifact_name }}
+          path: .core-package
+      - run: npm ci
+      - run: npm run build
+        env:
+          CORE_PACKAGE_DIR: ${{ github.workspace }}/.core-package
+          SITE_BASE: /picoli/
+      - name: Verify packaged image and Word engines
+        run: |
+          node lib/tests/wasm-smoke.mjs
+          node lib/tests/docx-smoke.mjs
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - name: Refuse superseded site builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SITE_SHA: ${{ github.sha }}
+        run: |
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/site" --jq '.object.sha')" = "$SITE_SHA"
+      - name: Deploy the single Vue app
+        id: publish
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e

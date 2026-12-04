@@ -1,22 +1,16 @@
-# Build output
-**/target/
-/web/pkg/
-/dist/
-
-# Local images and experiment output
-/artifacts/
-/output/
-/.playwright-cli/
-/samples/
-
-# Local research records
-/docs/architecture.md
-/docs/acceptance.md
-/docs/roadmap.md
-/docs/validation.md
-/config/acceptance.json
-
-# Local configuration
+node_modules/
+dist/
+lib/pkg/
+.core-package/
+output/
+.playwright-cli/
+public/core-version.json
+public/version.json
+public/LICENSE
+public/THIRD-PARTY-NOTICES.md
+public/Cargo.lock
+public/third-party-licenses.txt
+public/vendor/
 .env
 .env.*
 !.env.example

@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
 import { checkSizeBaseline, compareReports, parseArgs, quality, summarize } from './wasm-bench.mjs';
 import { syntheticPngs, decodeLosslessPng } from './wasm-bench-fixtures.mjs';
+import { licenseFiles, recipeFiles, verifyPackage, wasmOptFlags } from './package-wasm.mjs';
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
@@ -81,6 +82,8 @@ test('quality guard checks alpha, hidden RGB and gross corruption', () => {
 test('CLI requires explicit baselines and validates numeric options', () => {
   assert.equal(parseArgs(['smoke']).runs, 2);
   assert.equal(parseArgs(['record', '--baseline', '/tmp/new.json']).runs, 5);
+  assert.equal(parseArgs(['smoke', '--wasm-package-dir', 'target/custom-pkg']).wasmPackageDir, resolve('target/custom-pkg'));
+  assert.throws(() => parseArgs(['smoke', '--wasm-package-dir', 'a', '--wasm-package-dir', 'b']), /repeated/);
   for (const args of [[], ['record'], ['compare'], ['smoke', '--baseline', 'x'], ['smoke', '--runs', '0'], ['smoke', '--warmups', '0'], ['smoke', '--runs', '1.5'], ['smoke', '--runs', 'NaN'], ['smoke', '--runs', '2', '--runs', '3'], ['record', '--baseline', 'x', '--output', 'y'], ['compare', '--baseline', 'x', '--output', 'x'], ['smoke', '--max-time-percent', '10'], ['compare', '--baseline', 'x', '--max-size-percent', '-1']]) {
     assert.throws(() => parseArgs(args), `must reject ${args.join(' ')}`);
   }
@@ -98,6 +101,77 @@ test('record refuses to overwrite an existing baseline before loading WASM', () 
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+function packageFixture(directory) {
+  const files = [...licenseFiles, 'picoli_wasm.js', 'picoli_wasm_bg.wasm', 'picoli_wasm.d.ts', 'picoli_wasm_bg.wasm.d.ts', 'third-party-licenses.txt', 'package.json'];
+  for (const file of files) {
+    mkdirSync(dirname(join(directory, file)), { recursive: true });
+    writeFileSync(join(directory, file), file === 'package.json' ? JSON.stringify({ type: 'module', types: './picoli_wasm.d.ts' }) : `Test fixture for ${file}\n`);
+  }
+  const manifest = {
+    schemaVersion: 1, coreSha: 'a'.repeat(40), dirty: false,
+    toolchain: { channel: '1.94.1', rustc: 'rustc 1.94.1 (fixture)', wasmBindgen: 'wasm-bindgen 0.2.117', wasmOpt: 'wasm-opt version 116', cCompiler: 'clang version 18.0.0', archiver: 'LLVM version 18.0.0' },
+    buildFlags: { target: 'wasm32-unknown-unknown', profile: 'wasm-release', wasmBindgenTarget: 'web', wasmOpt: wasmOptFlags, RUSTFLAGS: '-C target-feature=+simd128', CFLAGS_wasm32_unknown_unknown: '-O3 -msimd128', CC_wasm32_unknown_unknown: 'clang', AR_wasm32_unknown_unknown: 'llvm-ar' },
+    build: { recipe: 'v1', recipeSha: 'b'.repeat(40), recipeDirty: false, sourceRepository: process.env.GITHUB_REPOSITORY || 'test/picoli',
+      recipeFilesSha256: Object.fromEntries(recipeFiles.map((file) => [file, hash(readFileSync(new URL(`../${file}`, import.meta.url)))])) },
+    files: Object.fromEntries(files.map((file) => [file, hash(readFileSync(join(directory, file)))])),
+  };
+  manifest.wasmSha256 = manifest.files['picoli_wasm_bg.wasm'];
+  manifest.build.cargoLockSha256 = manifest.files['Cargo.lock'];
+  manifest.build.bindingsSha256 = manifest.files['picoli_wasm.js'];
+  writeFileSync(join(directory, 'core-version.json'), JSON.stringify(manifest));
+  return manifest;
+}
+
+test('package verification checks SHA, clean provenance, compiler pins, recipe and inventory', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'picoli-package-test-'));
+  try {
+    const original = packageFixture(directory);
+    assert.equal((await verifyPackage(directory, original.coreSha, { requireClean: true })).dirty, false);
+    await assert.rejects(verifyPackage(directory, 'c'.repeat(40)), /SHA mismatch/);
+    await assert.rejects(verifyPackage(directory, 'main'), /full core commit SHA/);
+    for (const mutate of [
+      (m) => { m.dirty = true; },
+      (m) => { delete m.dirty; },
+      (m) => { m.build.recipe = 'v2'; },
+      (m) => { delete m.build.recipeSha; },
+      (m) => { m.build.recipeDirty = true; },
+      (m) => { m.build.recipeFilesSha256['scripts/build-wasm-package.sh'] = '0'.repeat(64); },
+      (m) => { m.toolchain.rustc = 'rustc 1.93.0 (wrong)'; },
+      (m) => { m.toolchain.cCompiler = 'gcc 14'; },
+      (m) => { m.buildFlags.RUSTFLAGS = '-C target-feature=-simd128'; },
+      (m) => { m.buildFlags.CFLAGS_wasm32_unknown_unknown = '-O2 -msimd128'; },
+      (m) => { m.buildFlags.wasmOpt = '-Oz'; },
+      (m) => { delete m.files['vendor/jpeg-encoder/LICENSE-IJG']; },
+      (m) => { m.wasmSha256 = '0'.repeat(64); },
+      (m) => { m.build.cargoLockSha256 = '0'.repeat(64); },
+    ]) {
+      const manifest = structuredClone(original); mutate(manifest);
+      writeFileSync(join(directory, 'core-version.json'), JSON.stringify(manifest));
+      await assert.rejects(verifyPackage(directory, original.coreSha, { requireClean: true }));
+    }
+    writeFileSync(join(directory, 'core-version.json'), JSON.stringify({ ...original, dirty: true }));
+    assert.equal((await verifyPackage(directory, original.coreSha)).dirty, true, 'local dirty packages are explicit, not presented as clean');
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('package verification rejects tampering, missing notices, extra files and symlinks', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'picoli-package-test-'));
+  try {
+    for (const mutate of [
+      () => writeFileSync(join(directory, 'picoli_wasm_bg.wasm'), 'tampered'),
+      () => rmSync(join(directory, 'third-party-licenses.txt')),
+      () => writeFileSync(join(directory, 'unexpected.js'), 'unexpected'),
+      () => { rmSync(join(directory, 'LICENSE')); symlinkSync(join(directory, 'Cargo.lock'), join(directory, 'LICENSE')); },
+    ]) {
+      rmSync(directory, { recursive: true, force: true });
+      mkdirSync(directory);
+      const manifest = packageFixture(directory);
+      mutate();
+      await assert.rejects(verifyPackage(directory, manifest.coreSha));
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
 test('warm-run summaries use all samples and the ordinary median', () => {

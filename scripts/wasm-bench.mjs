@@ -9,6 +9,7 @@ import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { syntheticPngs, decodeLosslessPng } from './wasm-bench-fixtures.mjs';
+import { verifyPackage } from './package-wasm.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const strengths = [0, 50, 100];
@@ -19,6 +20,7 @@ const help = `Usage (from the repository root, Node 24+):
   node scripts/wasm-bench.mjs compare --baseline /tmp/picoli-baseline.json [--output /tmp/picoli-current.json]
 
 Options:
+  --wasm-package-dir DIR   Package directory (or WASM_PACKAGE_DIR; default target/wasm-pkg).
   --runs N                 Measured warm runs per image/strength (default 5; smoke 2).
   --warmups N              Untimed warmups per image/strength (default 1; at least 1).
   --max-size-percent N     Allowed per-case size increase (default 2).
@@ -36,13 +38,13 @@ export function parseArgs(args) {
   if (mode === '--help' || mode === '-h') return { help: true };
   if (!['smoke', 'record', 'compare'].includes(mode)) throw new Error(help);
   const options = { mode, runs: mode === 'smoke' ? 2 : 5, warmups: 1, sizePercent: 2, sizeBytes: 64 };
-  const names = { '--baseline': 'baseline', '--output': 'output', '--runs': 'runs', '--warmups': 'warmups', '--max-size-percent': 'sizePercent', '--max-size-bytes': 'sizeBytes', '--max-time-percent': 'timePercent' };
+  const names = { '--wasm-package-dir': 'wasmPackageDir', '--baseline': 'baseline', '--output': 'output', '--runs': 'runs', '--warmups': 'warmups', '--max-size-percent': 'sizePercent', '--max-size-bytes': 'sizeBytes', '--max-time-percent': 'timePercent' };
   const seen = new Set();
   for (let i = 0; i < rest.length; i += 2) {
     const name = names[rest[i]], value = rest[i + 1];
     if (!name || value === undefined || value.startsWith('--') || seen.has(name)) throw new Error(`Invalid or repeated option: ${rest[i]}\n${help}`);
     seen.add(name);
-    if (name === 'baseline' || name === 'output') {
+    if (['baseline', 'output', 'wasmPackageDir'].includes(name)) {
       options[name] = resolve(value);
     } else {
       const number = Number(value);
@@ -148,11 +150,18 @@ async function run(options) {
     try { statSync(destination); throw new Error(`Refusing to overwrite existing report: ${destination}`); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
-  const wasmPath = new URL('../web/pkg/picoli_wasm_bg.wasm', import.meta.url);
+  const packageDir = resolve(options.wasmPackageDir || process.env.WASM_PACKAGE_DIR || resolve(root, 'target/wasm-pkg'));
+  const wasmPath = resolve(packageDir, 'picoli_wasm_bg.wasm');
+  const bindingsPath = resolve(packageDir, 'picoli_wasm.js');
   let wasm;
   try { wasm = readFileSync(wasmPath); }
-  catch (cause) { throw new Error('Missing web/pkg/picoli_wasm_bg.wasm. Build WASM using README.md first.', { cause }); }
-  const { initSync, compress_experimental, baseline_encode, compression_memory_plan, baseline_capabilities } = await import('../web/pkg/picoli_wasm.js');
+  catch (cause) { throw new Error(`Missing ${wasmPath}. Run bash scripts/build-wasm-package.sh or select --wasm-package-dir.`, { cause }); }
+  let packageManifest = null;
+  try {
+    packageManifest = JSON.parse(readFileSync(resolve(packageDir, 'core-version.json'), 'utf8'));
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  if (packageManifest) await verifyPackage(packageDir, packageManifest.coreSha);
+  const { initSync, compress_experimental, baseline_encode, compression_memory_plan, baseline_capabilities } = await import(pathToFileURL(bindingsPath).href);
   const setupStart = performance.now();
   const { memory } = initSync({ module: wasm });
   const setupMs = performance.now() - setupStart;
@@ -199,11 +208,13 @@ async function run(options) {
   const report = {
     schema_version: 1, measured_at: new Date().toISOString(), mode: options.mode,
     harness_sha256: hash(harness), strengths, runs: options.runs, warmups: options.warmups,
-    build: { git_revision: command('git', ['rev-parse', 'HEAD']), git_dirty: status === null ? null : status.length > 0,
+    build: { git_revision: packageManifest?.coreSha ?? command('git', ['rev-parse', 'HEAD']), git_dirty: packageManifest?.dirty ?? (status === null ? null : status.length > 0),
       git_status: status, wasm_sha256: hash(wasm), wasm_bytes: wasm.length, wasm_mtime: statSync(wasmPath).mtime.toISOString(),
-      bindings_sha256: hash(readFileSync(new URL('../web/pkg/picoli_wasm.js', import.meta.url))),
-      cargo_lock_sha256: hash(readFileSync(new URL('../Cargo.lock', import.meta.url))),
-      provenance: 'Existing working web/pkg binary; checkout revision is NOT proof of compiled-source revision. No embedded build provenance.',
+      bindings_sha256: hash(readFileSync(bindingsPath)),
+      cargo_lock_sha256: packageManifest?.build.cargoLockSha256 ?? hash(readFileSync(new URL('../Cargo.lock', import.meta.url))),
+      package_manifest: packageManifest, package_directory: packageDir,
+      provenance: packageManifest ? 'Package core-version.json and file digests verified; source/toolchain/flags recorded by package builder. Trust depends on package origin.'
+        : 'Unmanifested existing binary; checkout revision is NOT proof of compiled-source revision. No embedded build provenance.',
       installed_tools_not_verified_build_tools: { rustc: command('rustc', ['--version']), wasm_bindgen: command('wasm-bindgen', ['--version']), wasm_opt: command('wasm-opt', ['--version']) },
       environment_not_verified_build_flags: Object.fromEntries(['RUSTFLAGS', 'CC_wasm32_unknown_unknown', 'AR_wasm32_unknown_unknown', 'CFLAGS_wasm32_unknown_unknown'].map((key) => [key, process.env[key] ?? null])) },
     environment: { node: process.version, v8: process.versions.v8, platform: platform(), release: release(), arch: arch(), cpu: cpus()[0]?.model ?? null, logical_cpus: cpus().length, total_memory_bytes: totalmem() },

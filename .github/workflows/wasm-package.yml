@@ -1,0 +1,187 @@
+name: Reusable core WASM package
+
+on:
+  workflow_call:
+    inputs:
+      core_ref:
+        description: Full immutable core commit SHA, reachable from main
+        required: true
+        type: string
+      build_recipe:
+        description: Package recipe version (tooling is checked out from main)
+        default: v1
+        type: string
+    outputs:
+      artifact_name:
+        description: Standalone package artifact uploaded into this workflow run
+        value: ${{ jobs.package.outputs.artifact_name }}
+      core_sha:
+        description: Resolved immutable core source SHA
+        value: ${{ jobs.package.outputs.core_sha }}
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: Full immutable core commit SHA, reachable from main
+        required: true
+        type: string
+      build_recipe:
+        description: Package recipe version
+        default: v1
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  package:
+    # No pull_request / pull_request_target / workflow_run entrypoint. The site
+    # branch is trusted frontend code, but can only select core code from main.
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/site')
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact_name: ${{ steps.source.outputs.artifact_name }}
+      core_sha: ${{ steps.source.outputs.core_sha }}
+    steps:
+      - name: Check out trusted packaging recipe from main
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          path: pipeline
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+      - name: Resolve trusted core source and recipe
+        id: source
+        working-directory: pipeline
+        env:
+          CORE_REF: ${{ inputs.core_ref }}
+          BUILD_RECIPE: ${{ inputs.build_recipe }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RECIPE" == v1 ]] || { printf '%s\n' 'Unsupported package recipe' >&2; exit 1; }
+          [[ "$CORE_REF" =~ ^[a-f0-9]{40}$ ]] || { printf '%s\n' 'core_ref must be a full immutable SHA' >&2; exit 1; }
+          core_sha=$(git rev-parse --verify "$CORE_REF^{commit}")
+          git merge-base --is-ancestor "$core_sha" origin/main
+          printf 'core_sha=%s\nartifact_name=picoli-wasm-%s-v1\n' "$core_sha" "$core_sha" >> "$GITHUB_OUTPUT"
+      - name: Check out selected core independently of pipeline tooling
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ steps.source.outputs.core_sha }}
+          path: core-source
+          persist-credentials: false
+      - name: Find and validate a nonexpired trusted package
+        id: reuse
+        working-directory: pipeline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ARTIFACT_NAME: ${{ steps.source.outputs.artifact_name }}
+          CORE_SHA: ${{ steps.source.outputs.core_sha }}
+          CORE_SOURCE_DIR: ${{ github.workspace }}/core-source
+          PACKAGE_DIR: ${{ github.workspace }}/pipeline/target/wasm-pkg
+        run: |
+          set -euo pipefail
+          printf 'hit=false\n' >> "$GITHUB_OUTPUT"
+          candidates="$RUNNER_TEMP/wasm-package-candidates"
+          # Missing/expired/deleted artifacts or unavailable listing => rebuild.
+          if ! gh api --paginate "repos/$GH_REPO/actions/artifacts?name=$ARTIFACT_NAME&per_page=100" \
+            --jq '.artifacts[] | select(.expired == false) | "\(.id) \(.workflow_run.id)"' > "$candidates"; then
+            exit 0
+          fi
+          while read -r artifact_id run_id; do
+            [[ "$artifact_id" =~ ^[0-9]+$ && "$run_id" =~ ^[0-9]+$ ]] || continue
+            # A digest is integrity, not provenance. Only our successful main
+            # core/package workflows may seed reuse, never PR or site artifacts.
+            if ! gh api "repos/$GH_REPO/actions/runs/$run_id" --jq \
+              'select(.conclusion == "success" and .head_branch == "main" and (.event == "push" or .event == "workflow_dispatch") and (.path == ".github/workflows/core.yml" or .path == ".github/workflows/wasm-package.yml")) | [.repository.full_name, .head_repository.full_name] | @tsv' \
+              | grep -Fx "$GH_REPO"$'\t'"$GH_REPO"; then
+              continue
+            fi
+            candidate=$(mktemp -d "$RUNNER_TEMP/wasm-package.XXXXXX")
+            if ! gh api "repos/$GH_REPO/actions/artifacts/$artifact_id/zip" > "$candidate/package.zip"; then
+              rm -rf "$candidate"
+              continue
+            fi
+            # Extract data in its own empty directory; never execute downloaded
+            # JS until trusted provenance, inventory and digests are validated.
+            if ! python3 -I - "$candidate/package.zip" "$candidate/pkg" <<'PY'
+          import pathlib, stat, sys, zipfile
+          archive, destination = sys.argv[1:]
+          with zipfile.ZipFile(archive) as z:
+              entries = z.infolist()
+              assert sum(e.file_size for e in entries) < 100 * 1024 * 1024, 'Package too large'
+              names = set()
+              for entry in entries:
+                  path = pathlib.PurePosixPath(entry.filename)
+                  assert not path.is_absolute() and '..' not in path.parts and '\\' not in entry.filename
+                  assert entry.filename not in names, 'Duplicate archive entry'
+                  names.add(entry.filename)
+                  assert not stat.S_ISLNK(entry.external_attr >> 16), 'Symlink in package'
+              pathlib.Path(destination).mkdir()
+              z.extractall(destination)
+          PY
+            then
+              rm -rf "$candidate"
+              continue
+            fi
+            if node scripts/package-wasm.mjs verify "$candidate/pkg" "$CORE_SHA" --require-clean; then
+              recipe_sha=$(node --input-type=module -e 'import fs from "node:fs"; console.log(JSON.parse(fs.readFileSync(process.argv[1])).build.recipeSha)' "$candidate/pkg/core-version.json")
+              if git merge-base --is-ancestor "$recipe_sha" origin/main; then
+                mkdir -p "$(dirname "$PACKAGE_DIR")"
+                mv "$candidate/pkg" "$PACKAGE_DIR"
+                rm -rf "$candidate"
+                printf 'hit=true\nsource_run_id=%s\n' "$run_id" >> "$GITHUB_OUTPUT"
+                break
+              fi
+            fi
+            rm -rf "$candidate"
+          done < "$candidates"
+      - name: Reuse pinned compiler dependencies and incremental objects
+        if: steps.reuse.outputs.hit != 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+            ~/.cargo/bin/wasm-bindgen
+            core-source/target
+          key: ${{ runner.os }}-picoli-core-wasm-v1-${{ hashFiles('core-source/Cargo.lock', 'core-source/rust-toolchain.toml') }}
+      - name: Install LLVM and Binaryen
+        if: steps.reuse.outputs.hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang llvm binaryen
+      - name: Build independently reusable package from selected source
+        if: steps.reuse.outputs.hit != 'true'
+        env:
+          CORE_SOURCE_DIR: ${{ github.workspace }}/core-source
+          WASM_PACKAGE_DIR: ${{ github.workspace }}/pipeline/target/wasm-pkg
+          CC_wasm32_unknown_unknown: clang
+          AR_wasm32_unknown_unknown: llvm-ar
+          CFLAGS_wasm32_unknown_unknown: -O3 -msimd128
+          RUSTFLAGS: -C target-feature=+simd128
+        run: bash pipeline/scripts/build-wasm-package.sh
+      - name: Verify package and core-only smoke/size/transparency gates
+        env:
+          CORE_SOURCE_DIR: ${{ github.workspace }}/core-source
+          WASM_PACKAGE_DIR: ${{ github.workspace }}/pipeline/target/wasm-pkg
+          CORE_SHA: ${{ steps.source.outputs.core_sha }}
+        run: |
+          node pipeline/scripts/package-wasm.mjs verify "$WASM_PACKAGE_DIR" "$CORE_SHA" --require-clean
+          node pipeline/crates/picoli-wasm/tests/wasm-smoke.mjs
+          node pipeline/scripts/wasm-bench.mjs smoke
+      - name: Upload standalone package into current run
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ steps.source.outputs.artifact_name }}
+          path: pipeline/target/wasm-pkg
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 0

@@ -1,10 +1,12 @@
-// Execute the actual built web-target WASM in Node (not a browser test).
+// Exercise the actual standalone web-target WASM in Node, without frontend code.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { deflateSync } from 'node:zlib';
-import { Worker } from 'node:worker_threads';
-import { initSync, compress_experimental, compression_memory_plan, baseline_capabilities } from '../pkg/picoli_wasm.js';
-import { crc32 } from '../download.js';
+import { resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { crc32, deflateSync } from 'node:zlib';
+
+const packageDir = resolve(process.env.WASM_PACKAGE_DIR || fileURLToPath(new URL('../../../target/wasm-pkg', import.meta.url)));
+const { initSync, compress_experimental, compression_memory_plan, baseline_capabilities } = await import(pathToFileURL(resolve(packageDir, 'picoli_wasm.js')).href);
 
 function chunk(type, data) {
   const name = Buffer.from(type);
@@ -29,7 +31,7 @@ for (let y = 0; y < 64; y++) {
   rows.push(row);
 }
 const input = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header), chunk('IDAT', deflateSync(Buffer.concat(rows), { level: 0 })), chunk('IEND', Buffer.alloc(0))]);
-const compiledModule = new WebAssembly.Module(readFileSync(new URL('../pkg/picoli_wasm_bg.wasm', import.meta.url)));
+const compiledModule = new WebAssembly.Module(readFileSync(resolve(packageDir, 'picoli_wasm_bg.wasm')));
 initSync({ module: compiledModule });
 const plan = JSON.parse(compression_memory_plan(input));
 assert.equal(plan.memory_mib, 128);
@@ -44,8 +46,7 @@ assert.equal(largePlan.width, 4464); assert.equal(largePlan.height, 3173);
 assert.throws(() => compress_experimental(headerOnly, 50, 128), /budget/);
 const hugeHeader = Buffer.from(largeHeader); hugeHeader.writeUInt32BE(5000, 0); hugeHeader.writeUInt32BE(5000, 4);
 const huge = Buffer.concat([input.subarray(0, 8), chunk('IHDR', hugeHeader), chunk('IDAT', deflateSync(Buffer.concat(rows))), chunk('IEND', Buffer.alloc(0))]);
-const hugePlan = JSON.parse(compression_memory_plan(huge));
-assert.equal(hugePlan.memory_mib, 2048);
+assert.equal(JSON.parse(compression_memory_plan(huge)).memory_mib, 2048);
 const overflowHeader = Buffer.from(largeHeader); overflowHeader.writeUInt32BE(0xffffffff, 0); overflowHeader.writeUInt32BE(0xffffffff, 4);
 const overflow = Buffer.concat([input.subarray(0, 8), chunk('IHDR', overflowHeader), chunk('IDAT', deflateSync(Buffer.concat(rows))), chunk('IEND', Buffer.alloc(0))]);
 assert.throws(() => compression_memory_plan(overflow), /overflow|limit/i);
@@ -57,43 +58,4 @@ assert.deepEqual(result.subarray(0, 8), input.subarray(0, 8));
 assert.equal(result.readUInt32BE(16), 64); assert.equal(result.readUInt32BE(20), 64);
 assert.equal(JSON.parse(baseline_capabilities()).default_strength_percent, 50);
 assert.throws(() => compress_experimental(new Uint8Array([0, 1, 2])));
-console.log(`Actual WASM smoke passed: ${input.length} -> ${result.length} B; zero-strength byte-exact; defaults unchanged.`);
-
-async function checkClonedWorker() {
-  const worker = new Worker(new URL('./worker-smoke-adapter.mjs', import.meta.url));
-  let requests = 0, pending;
-  worker.on('message', data => {
-    try {
-      if (data.type === 'wasm-module-request') {
-        assert.equal(++requests, 1, 'a live worker requests the compiled module only once');
-        worker.postMessage({ type: 'wasm-module', module: compiledModule });
-      } else if (data.type === 'result') pending?.resolve(data);
-      else if (data.type === 'error') pending?.reject(new Error(data.message));
-    } catch (error) { pending?.reject(error); }
-  });
-  worker.on('error', error => pending?.reject(error));
-  worker.on('exit', code => pending?.reject(new Error(`worker exited early: ${code}`)));
-  try {
-    for (const strength of [50, 0]) {
-      let timer;
-      try {
-        const reply = new Promise((resolve, reject) => {
-          pending = { resolve, reject };
-          timer = setTimeout(() => reject(new Error('cloned worker timed out')), 20000);
-        });
-        const copy = Uint8Array.from(input).buffer;
-        worker.postMessage({ type: 'compress', input: copy, strength }, [copy]);
-        const actual = await reply;
-        assert.deepEqual(Buffer.from(actual.buffer), strength === 0 ? input : result);
-        assert.ok(actual.milliseconds >= 0);
-      } finally {
-        clearTimeout(timer);
-        pending = null;
-      }
-    }
-    assert.equal(requests, 1);
-  } finally { await worker.terminate(); }
-}
-await checkClonedWorker();
-await checkClonedWorker();
-console.log('Real compression workers passed: one compiled module cloned into two fresh workers, reused within each worker, no worker fetch, byte-identical outputs.');
+console.log(`Core WASM smoke passed: ${input.length} -> ${result.length} B; zero-strength byte-exact; defaults unchanged.`);

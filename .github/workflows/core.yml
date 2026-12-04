@@ -1,0 +1,73 @@
+name: Core checks and WASM package
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - 'crates/**'
+      - 'vendor/**'
+      - 'LICENSE'
+      - 'THIRD-PARTY-NOTICES.md'
+      - 'scripts/build-wasm-package.sh'
+      - 'scripts/package-wasm.mjs'
+      - 'scripts/wasm-bench*.mjs'
+      - 'scripts/fixtures/**'
+      - '.github/workflows/core.yml'
+      - '.github/workflows/wasm-package.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - 'crates/**'
+      - 'vendor/**'
+      - 'scripts/**'
+      - '.github/workflows/core.yml'
+      - '.github/workflows/wasm-package.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+      - name: Check pinned Rust core
+        run: |
+          rustup show active-toolchain
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+      - name: Check standalone packaging and regression harness
+        run: |
+          bash -n scripts/build-wasm-package.sh
+          node --check scripts/package-wasm.mjs
+          node --check crates/picoli-wasm/tests/wasm-smoke.mjs
+          node --test scripts/wasm-bench.test.mjs
+
+  wasm:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: check
+    uses: ./.github/workflows/wasm-package.yml
+    with:
+      core_ref: ${{ github.sha }}
+      build_recipe: v1

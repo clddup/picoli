@@ -76,12 +76,13 @@ fn rgb_icc_identity_exif_survive_baseline_and_all_jpeg_search_families() {
     let result = quality::compress(&source, Strength::default()).unwrap();
     assert!(result.bytes <= source.len());
     check(&result.data);
+    let zero = quality::compress(&source, Strength::new(0).unwrap()).unwrap();
+    assert!(zero.bytes <= source.len());
     assert_eq!(
-        quality::compress(&source, Strength::new(0).unwrap())
-            .unwrap()
-            .data,
-        source
+        decode_baseline(&zero.data).unwrap().pixels,
+        reference.pixels
     );
+    check(&zero.data);
     assert!(encode_png_lossless(&reference).is_err());
     for job in [
         Job::PngLossless,

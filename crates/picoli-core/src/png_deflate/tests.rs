@@ -153,7 +153,7 @@ fn stage_appends_one_strict_lossless_winner_and_is_idempotent() {
     assert_eq!(candidates.len(), 2);
 }
 #[test]
-fn zero_strength_low_budget_and_jpeg_leave_whole_control_unchanged() {
+fn zero_strength_optimizes_while_low_budget_and_jpeg_keep_control() {
     let input = fixture(79, 83, 8, 6);
     let reference = crate::decode_baseline(&input).unwrap();
     let mut analysis = Analysis::for_reference(&reference, 128 * 1024 * 1024).unwrap();
@@ -166,8 +166,17 @@ fn zero_strength_low_budget_and_jpeg_leave_whole_control_unchanged() {
         Strength::new(0).unwrap(),
     )
     .unwrap();
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].data, input);
+    assert_eq!(candidates.len(), 2);
+    let selected = quality::best(candidates.iter(), Strength::new(0).unwrap()).unwrap();
+    assert!(selected.bytes < input.len());
+    assert_eq!(
+        crate::decode_baseline(&selected.data)
+            .unwrap()
+            .rgba()
+            .unwrap(),
+        reference.rgba().unwrap()
+    );
+    let mut candidates = vec![quality::original(&reference, &analysis, &input).unwrap()];
     analysis.memory_budget_bytes = 1;
     refine(
         &input,

@@ -169,7 +169,7 @@ fn refine_original_with(
     strength: Strength,
     evaluate_single: bool,
 ) -> Result<bool, Error> {
-    if strength.percent() == 0 || reference.source_format != "jpeg" || reference.alpha.is_some() {
+    if reference.source_format != "jpeg" || reference.alpha.is_some() {
         return Ok(false);
     }
     let Some(current) = quality::best(candidates.iter(), strength) else {

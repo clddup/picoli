@@ -243,7 +243,7 @@ fn refine_impl(
     fixed_level: Option<i32>,
     verify_decode: bool,
 ) -> Result<(), Error> {
-    if strength.percent() == 0 || reference.source_format != "png" {
+    if reference.source_format != "png" {
         return Ok(());
     }
     let Some(winner) = quality::best(candidates.iter(), strength) else {

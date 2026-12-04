@@ -516,8 +516,16 @@ fn skipped_types_zero_strength_and_malformed_admitted_control_are_distinct() {
     let mut r = template(19, 25);
     let a = Analysis::new(&r.pixels).unwrap();
     let mut candidates = vec![dummy(&r, &a, 444)];
-    quality::refine_jpeg_table_candidates(&[0], &r, &a, &mut candidates, Strength::new(0).unwrap())
-        .unwrap();
+    assert!(
+        quality::refine_jpeg_table_candidates(
+            &[0],
+            &r,
+            &a,
+            &mut candidates,
+            Strength::new(0).unwrap()
+        )
+        .is_err()
+    );
     assert!(
         quality::refine_jpeg_table_candidates(&[0], &r, &a, &mut candidates, Strength::default())
             .is_err()
@@ -855,9 +863,9 @@ fn coupled_repair_bypass_and_capture_errors_remain_distinct() {
     let mut r = template(19, 25);
     let a = Analysis::new(&r.pixels).unwrap();
     let mut candidates = vec![dummy(&r, &a, 444)];
-    repair::refine(&[0], &r, &a, &mut candidates, Strength::new(0).unwrap()).unwrap();
+    assert!(repair::refine(&[0], &r, &a, &mut candidates, Strength::new(0).unwrap()).is_err());
     assert!(repair::refine(&[0], &r, &a, &mut candidates, Strength::default()).is_err());
-    assert!(!refine_original(&[0], &r, &a, &mut candidates, Strength::new(0).unwrap()).unwrap());
+    assert!(refine_original(&[0], &r, &a, &mut candidates, Strength::new(0).unwrap()).is_err());
     for parameters in [
         Parameters::Original {
             source_format: "jpeg",

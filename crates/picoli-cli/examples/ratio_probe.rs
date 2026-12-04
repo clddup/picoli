@@ -28,9 +28,6 @@ fn verify(source: &[u8], output: &[u8], strength: Strength, budget: u64) -> Resu
     assert_eq!(reference.source_format, decoded.source_format);
     assert_eq!(reference.pixels.dimensions(), decoded.pixels.dimensions());
     assert!(output.len() <= source.len());
-    if strength.percent() == 0 {
-        assert_eq!(output, source);
-    }
     quality::verify_transparency(&reference, output, budget)?;
     Ok(score)
 }
@@ -55,9 +52,11 @@ fn finish_png(
         )?;
     }
     quality::refine_png_deflate_fast(source, reference, analysis, &mut candidates, strength)?;
+    let selected = quality::best(candidates.iter(), strength)
+        .ok_or(Error::Argument("no candidate meets error bounds"))?;
     let index = candidates
         .iter()
-        .position(|c| std::ptr::eq(c, quality::best(candidates.iter(), strength).unwrap()))
+        .position(|c| std::ptr::eq(c, selected))
         .unwrap();
     Ok(candidates.swap_remove(index))
 }
@@ -108,8 +107,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
             );
         } else {
-            if plan.format != "png" || strength.percent() == 0 {
-                return Err("profiles requires a PNG and positive strength".into());
+            if plan.format != "png" {
+                return Err("profiles requires a PNG".into());
             }
             let reference = picoli_core::decode_with_budget(&source, budget)?;
             let analysis = Analysis::for_reference(&reference, budget)?;
@@ -148,4 +147,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+
+    fn png(pixels: &RgbaImage, compression: image::codecs::png::CompressionType) -> Vec<u8> {
+        let mut data = Vec::new();
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut data,
+            compression,
+            image::codecs::png::FilterType::NoFilter,
+        )
+        .write_image(
+            pixels.as_raw(),
+            pixels.width(),
+            pixels.height(),
+            ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+        data
+    }
+
+    #[test]
+    fn zero_strength_verifies_reencoded_identical_samples() {
+        let pixels = RgbaImage::from_pixel(16, 16, Rgba([12, 34, 56, 0]));
+        let source = png(&pixels, image::codecs::png::CompressionType::Uncompressed);
+        let output = png(&pixels, image::codecs::png::CompressionType::Best);
+        assert!(output.len() < source.len());
+        verify(
+            &source,
+            &output,
+            Strength::new(0).unwrap(),
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn zero_strength_accepts_low_alpha_rgb_changes_within_score_limits() {
+        let pixels = RgbaImage::from_pixel(16, 16, Rgba([10, 20, 30, 1]));
+        let source = png(&pixels, image::codecs::png::CompressionType::Uncompressed);
+        let changed = RgbaImage::from_pixel(16, 16, Rgba([11, 20, 30, 1]));
+        let output = png(&changed, image::codecs::png::CompressionType::Best);
+        assert_ne!(pixels, changed);
+        verify(
+            &source,
+            &output,
+            Strength::new(0).unwrap(),
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[should_panic]
+    fn zero_strength_verification_rejects_changed_hidden_rgb() {
+        let pixels = RgbaImage::from_pixel(16, 16, Rgba([12, 34, 56, 0]));
+        let source = png(&pixels, image::codecs::png::CompressionType::Uncompressed);
+        let changed = RgbaImage::from_pixel(16, 16, Rgba([13, 34, 56, 0]));
+        let output = png(&changed, image::codecs::png::CompressionType::Best);
+        verify(
+            &source,
+            &output,
+            Strength::new(0).unwrap(),
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+    }
 }

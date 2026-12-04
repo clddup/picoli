@@ -20,9 +20,6 @@ pub(crate) fn refine(
     candidates: &mut Vec<Candidate>,
     strength: Strength,
 ) -> Result<(), Error> {
-    if strength.percent() == 0 {
-        return Ok(());
-    }
     let Some(winner) = quality::best(candidates.iter(), strength) else {
         return Ok(());
     };

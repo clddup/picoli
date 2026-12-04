@@ -18,7 +18,7 @@ pub(super) fn refine(
     candidates: &mut Vec<Candidate>,
     strength: Strength,
 ) -> Result<(), Error> {
-    if strength.percent() == 0 || reference.source_format != "jpeg" || reference.alpha.is_some() {
+    if reference.source_format != "jpeg" || reference.alpha.is_some() {
         return Ok(());
     }
     let Some(current) = quality::best(candidates.iter(), strength) else {

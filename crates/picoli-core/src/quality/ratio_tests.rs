@@ -127,10 +127,14 @@ fn preserved_case(with_alpha: bool) -> (Vec<u8>, Reference, Analysis, Vec<Candid
 
 #[test]
 fn shared_png_finishing_matches_existing_single_winner_stages() {
-    for with_alpha in [false, true] {
+    for (with_alpha, strength) in [
+        (false, Strength::default()),
+        (true, Strength::default()),
+        (false, Strength::new(0).unwrap()),
+        (true, Strength::new(0).unwrap()),
+    ] {
         let (source, reference, analysis, mut candidates) = preserved_case(with_alpha);
         let (_, _, _, mut expected) = preserved_case(with_alpha);
-        let strength = Strength::default();
         let prefix: Vec<_> = candidates
             .iter()
             .map(|c| (c.id.clone(), c.bytes, c.data.clone()))
@@ -194,19 +198,14 @@ fn shared_png_finishing_matches_existing_single_winner_stages() {
 }
 
 #[test]
-fn shared_png_finishing_skips_zero_strength_and_other_formats() {
-    for png in [false, true] {
-        let (source, mut reference, analysis, mut candidates) = preserved_case(false);
-        let strength = if png {
-            Strength::new(0).unwrap()
-        } else {
-            reference.source_format = "jpeg";
-            Strength::default()
-        };
-        let before: Vec<_> = candidates
-            .iter()
-            .map(|c| (c.id.clone(), c.bytes, c.data.clone()))
-            .collect();
+fn shared_png_finishing_skips_other_formats() {
+    let (source, mut reference, analysis, mut candidates) = preserved_case(false);
+    reference.source_format = "jpeg";
+    let before: Vec<_> = candidates
+        .iter()
+        .map(|c| (c.id.clone(), c.bytes, c.data.clone()))
+        .collect();
+    for strength in [Strength::new(0).unwrap(), Strength::default()] {
         finish_png_candidates(&source, &reference, &analysis, &mut candidates, strength).unwrap();
         let after: Vec<_> = candidates
             .iter()

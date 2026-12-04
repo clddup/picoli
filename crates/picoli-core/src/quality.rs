@@ -300,9 +300,6 @@ pub fn refine_png_candidates(
     candidates: &mut Vec<Candidate>,
     strength: Strength,
 ) -> Result<(), Error> {
-    if strength.percent() == 0 {
-        return Ok(());
-    }
     let Some(winner) = best(candidates.iter(), strength) else {
         return Ok(());
     };
@@ -355,9 +352,6 @@ pub fn refine_jpeg_candidates(
     candidates: &mut Vec<Candidate>,
     strength: Strength,
 ) -> Result<(), Error> {
-    if strength.percent() == 0 {
-        return Ok(());
-    }
     let Some(winner) = best(candidates.iter(), strength) else {
         return Ok(());
     };
@@ -416,9 +410,6 @@ pub fn refine_jpeg_eob_candidates(
     candidates: &mut Vec<Candidate>,
     strength: Strength,
 ) -> Result<(), Error> {
-    if strength.percent() == 0 {
-        return Ok(());
-    }
     let Some(winner) = best(candidates.iter(), strength) else {
         return Ok(());
     };
@@ -484,9 +475,6 @@ pub fn refine_jpeg_scan_huffman_candidates(
     candidates: &mut Vec<Candidate>,
     strength: Strength,
 ) -> Result<(), Error> {
-    if strength.percent() == 0 {
-        return Ok(());
-    }
     let Some(winner) = best(candidates.iter(), strength) else {
         return Ok(());
     };
@@ -669,7 +657,7 @@ pub fn finish_png_candidates(
     candidates: &mut Vec<Candidate>,
     strength: Strength,
 ) -> Result<(), Error> {
-    if strength.percent() == 0 || reference.source_format != "png" {
+    if reference.source_format != "png" {
         return Ok(());
     }
     refine_png_candidates(source, candidates, strength)?;
@@ -681,7 +669,7 @@ pub fn finish_png_candidates(
 }
 
 /// Preserve input format and fall back to the original rather than lower quality
-/// bounds or return a larger file. Strength 0 is a byte-identical pass-through.
+/// bounds or return a larger file. Strength 0 uses the same score-based selection.
 pub fn compress(source: &[u8], strength: Strength) -> Result<Candidate, Error> {
     compress_with_budget(source, strength, crate::resources::DEFAULT_MEMORY_BYTES)
 }
@@ -695,114 +683,101 @@ pub fn compress_with_budget(
     let analysis = Analysis::for_reference(&reference, memory_budget_bytes)?;
     let pixels = u64::from(reference.pixels.width()) * u64::from(reference.pixels.height());
     let mut candidates = vec![original(&reference, &analysis, source)?];
-    if strength.percent() > 0 {
-        if reference.source_format == "jpeg" {
-            let limits = strength.limits();
-            // Probe 420 first: when 420 passes with comfortable quantization headroom
-            // (scale >= 25), wider chroma samplings are much larger and skipped.
-            // If 420 passes only at tiny scale (chroma-sensitive edges), skip 422 and
-            // also check 444 so quality-constrained photos keep optimal compression.
-            let mut skip_422 = false;
-            for sampling in [420u16, 422, 444] {
-                if sampling == 422 && skip_422 {
-                    continue;
-                }
-                let mut prepared = jpeg::PreparedSampling::new(&reference, sampling)?;
-                let mut max_scale = 0u16;
-                let mut sampling_accepted = false;
-                for shape in [
-                    crate::optimize::Shape::Detail,
-                    crate::optimize::Shape::Spectrum,
-                    crate::optimize::Shape::Standard,
-                ] {
-                    if let Some(c) = crate::jpeg_search::run_prepared(
-                        &mut prepared,
-                        strength,
-                        |p, scale| {
-                            jpeg::score_prepared(p, &reference, &analysis, shape, scale, limits)
-                        },
-                        |p, scale, score| {
-                            jpeg::encode_prepared(p, &reference, &analysis, shape, scale, score)
-                        },
-                    )? {
-                        sampling_accepted = true;
-                        if let Parameters::Jpeg {
-                            quantization_scale, ..
-                        } = c.parameters
-                        {
-                            max_scale = max_scale.max(quantization_scale);
-                        }
-                        candidates.push(c);
+    if reference.source_format == "jpeg" {
+        let limits = strength.limits();
+        // Probe 420 first: when 420 passes with comfortable quantization headroom
+        // (scale >= 25), wider chroma samplings are much larger and skipped.
+        // If 420 passes only at tiny scale (chroma-sensitive edges), skip 422 and
+        // also check 444 so quality-constrained photos keep optimal compression.
+        let mut skip_422 = false;
+        for sampling in [420u16, 422, 444] {
+            if sampling == 422 && skip_422 {
+                continue;
+            }
+            let mut prepared = jpeg::PreparedSampling::new(&reference, sampling)?;
+            let mut max_scale = 0u16;
+            let mut sampling_accepted = false;
+            for shape in [
+                crate::optimize::Shape::Detail,
+                crate::optimize::Shape::Spectrum,
+                crate::optimize::Shape::Standard,
+            ] {
+                if let Some(c) = crate::jpeg_search::run_prepared(
+                    &mut prepared,
+                    strength,
+                    |p, scale| jpeg::score_prepared(p, &reference, &analysis, shape, scale, limits),
+                    |p, scale, score| {
+                        jpeg::encode_prepared(p, &reference, &analysis, shape, scale, score)
+                    },
+                )? {
+                    sampling_accepted = true;
+                    if let Parameters::Jpeg {
+                        quantization_scale, ..
+                    } = c.parameters
+                    {
+                        max_scale = max_scale.max(quantization_scale);
                     }
+                    candidates.push(c);
                 }
-                if sampling == 420 && sampling_accepted {
-                    if max_scale >= 25 {
-                        break;
-                    }
-                    skip_422 = true;
-                } else if sampling == 422 && sampling_accepted && max_scale >= 25 {
+            }
+            if sampling == 420 && sampling_accepted {
+                if max_scale >= 25 {
                     break;
                 }
+                skip_422 = true;
+            } else if sampling == 422 && sampling_accepted && max_scale >= 25 {
+                break;
             }
+        }
+    } else {
+        let limits = strength.limits();
+        let hist = palette::Histogram::new(&reference, &analysis);
+        // Track only the best generated lossy PNG (encoded at the same fast/mid
+        // level) so a tightly pre-compressed source PNG does not prune level-1
+        // predictive probes before final libdeflate packing.
+        let mut best_png_bytes: Option<usize> = None;
+        let mut covered_all_bins = false;
+        let palette_sizes: &[usize] = if pixels >= 2_000_000 {
+            &[256, 128, 64, 32, 16, 12, 8, 4]
         } else {
-            let limits = strength.limits();
-            let hist = palette::Histogram::new(&reference, &analysis);
-            // Track only the best generated lossy PNG (encoded at the same fast/mid
-            // level) so a tightly pre-compressed source PNG does not prune level-1
-            // predictive probes before final libdeflate packing.
-            let mut best_png_bytes: Option<usize> = None;
-            let mut covered_all_bins = false;
-            let palette_sizes: &[usize] = if pixels >= 2_000_000 {
-                &[256, 128, 64, 32, 16, 12, 8, 4]
-            } else {
-                &[256, 128, 64, 32, 16, 12, 8, 6, 5, 4]
-            };
-            // Probe palettes largest-to-smallest so once a palette size cannot
-            // meet quality limits, smaller palettes are pruned immediately.
-            for &colors in palette_sizes {
-                if colors > hist.bin_count() && covered_all_bins {
-                    continue;
-                }
-                if colors >= hist.bin_count() {
-                    covered_all_bins = true;
-                }
-                match run_png_palette_job(
-                    &reference,
-                    &analysis,
-                    &hist,
-                    colors,
-                    limits,
-                    best_png_bytes,
-                )? {
-                    PaletteOutcome::Candidate(mut c) => {
-                        preserve_png_density(source, &mut c)?;
-                        best_png_bytes = Some(best_png_bytes.map_or(c.bytes, |b| b.min(c.bytes)));
-                        candidates.push(c);
-                    }
-                    PaletteOutcome::PrunedSize => {}
-                    PaletteOutcome::RejectedQuality => break,
-                }
+            &[256, 128, 64, 32, 16, 12, 8, 6, 5, 4]
+        };
+        // Probe palettes largest-to-smallest so once a palette size cannot
+        // meet quality limits, smaller palettes are pruned immediately.
+        for &colors in palette_sizes {
+            if colors > hist.bin_count() && covered_all_bins {
+                continue;
             }
-            if let Some(mut c) = predictive::search_bounded_with_target(
-                &reference,
-                &analysis,
-                limits,
-                best_png_bytes,
-            )? {
-                preserve_png_density(source, &mut c)?;
-                best_png_bytes = Some(best_png_bytes.map_or(c.bytes, |b| b.min(c.bytes)));
-                candidates.push(c);
+            if colors >= hist.bin_count() {
+                covered_all_bins = true;
             }
-            // Defer full lossless re-encode unless the image is small, low-color,
-            // or lossy candidates did not beat the input file.
-            if (pixels <= 262_144
-                || hist.bin_count() <= 256
-                || best_png_bytes.is_none_or(|b| b >= source.len()))
-                && let Some(mut c) = run_job(&reference, &analysis, Job::PngLossless, strength)?
+            match run_png_palette_job(&reference, &analysis, &hist, colors, limits, best_png_bytes)?
             {
-                preserve_png_density(source, &mut c)?;
-                candidates.push(c);
+                PaletteOutcome::Candidate(mut c) => {
+                    preserve_png_density(source, &mut c)?;
+                    best_png_bytes = Some(best_png_bytes.map_or(c.bytes, |b| b.min(c.bytes)));
+                    candidates.push(c);
+                }
+                PaletteOutcome::PrunedSize => {}
+                PaletteOutcome::RejectedQuality => break,
             }
+        }
+        if let Some(mut c) =
+            predictive::search_bounded_with_target(&reference, &analysis, limits, best_png_bytes)?
+        {
+            preserve_png_density(source, &mut c)?;
+            best_png_bytes = Some(best_png_bytes.map_or(c.bytes, |b| b.min(c.bytes)));
+            candidates.push(c);
+        }
+        // Defer full lossless re-encode unless the image is small, low-color,
+        // or lossy candidates did not beat the input file.
+        if (pixels <= 262_144
+            || hist.bin_count() <= 256
+            || best_png_bytes.is_none_or(|b| b >= source.len()))
+            && let Some(mut c) = run_job(&reference, &analysis, Job::PngLossless, strength)?
+        {
+            preserve_png_density(source, &mut c)?;
+            candidates.push(c);
         }
     }
     if reference.source_format == "jpeg" {
@@ -972,22 +947,145 @@ mod tests {
         }
     }
     #[test]
-    fn zero_strength_returns_identical_input_and_preserves_format() {
-        let reference = Reference {
-            pixels: image::RgbImage::from_pixel(17, 13, image::Rgb([40, 80, 160])),
+    fn zero_strength_reencodes_with_score_limits_and_transparency_protection() {
+        let mut reference = Reference {
+            pixels: image::RgbImage::from_fn(33, 19, |x, y| {
+                image::Rgb([(x * 7) as u8, (y * 11) as u8, ((x + y) * 3) as u8])
+            }),
             alpha: None,
             source_format: "test",
             jpeg_metadata: Default::default(),
         };
-        for data in [
-            crate::encode_png_lossless(&reference).unwrap(),
-            crate::encode_jpeg_baseline(&reference, 80).unwrap(),
-        ] {
-            assert_eq!(
-                compress(&data, Strength::new(0).unwrap()).unwrap().data,
-                data
-            );
+        let mut inputs = vec![crate::encode_jpeg_baseline(&reference, 80).unwrap()];
+        for alpha in [None, Some(0), Some(1), Some(127)] {
+            reference.alpha = alpha.map(|value| {
+                image::GrayImage::from_fn(33, 19, |x, y| {
+                    image::Luma([if (x + y) % 7 == 0 { 0 } else { value }])
+                })
+            });
+            let mut data = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut data, 33, 19);
+                encoder.set_color(if alpha.is_some() {
+                    png::ColorType::Rgba
+                } else {
+                    png::ColorType::Rgb
+                });
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.set_deflate_compression(png::DeflateCompression::Level(0));
+                let pixels = if alpha.is_some() {
+                    reference.rgba().unwrap().into_raw()
+                } else {
+                    reference.pixels.as_raw().clone()
+                };
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&pixels)
+                    .unwrap();
+            }
+            inputs.push(data);
         }
+        for data in inputs {
+            let before = crate::decode_baseline(&data).unwrap();
+            let selected = compress(&data, Strength::new(0).unwrap()).unwrap();
+            let after = crate::decode_baseline(&selected.data).unwrap();
+            assert_eq!(after.source_format, before.source_format);
+            let analysis =
+                Analysis::for_reference(&before, crate::resources::DEFAULT_MEMORY_BYTES).unwrap();
+            assert!(
+                Strength::new(0)
+                    .unwrap()
+                    .limits()
+                    .accepts(&analysis.score(&after.pixels).unwrap())
+            );
+            assert_eq!(after.alpha, before.alpha);
+            verify_transparency(
+                &before,
+                &selected.data,
+                crate::resources::DEFAULT_MEMORY_BYTES,
+            )
+            .unwrap();
+            assert_eq!(selected.score.loss, 0.0);
+            assert!(selected.bytes <= data.len());
+            if before.source_format == "png" {
+                assert!(selected.bytes < data.len());
+                assert!(!matches!(selected.parameters, Parameters::Original { .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn zero_strength_uses_scores_not_extra_rgb_identity_for_low_alpha() {
+        let reference = Reference {
+            pixels: image::RgbImage::from_pixel(17, 13, image::Rgb([10, 20, 30])),
+            alpha: Some(image::GrayImage::from_pixel(17, 13, image::Luma([1]))),
+            source_format: "png",
+            jpeg_metadata: Default::default(),
+        };
+        let analysis =
+            Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES).unwrap();
+        let mut changed = Reference {
+            pixels: image::RgbImage::from_pixel(17, 13, image::Rgb([11, 20, 30])),
+            alpha: reference.alpha.clone(),
+            source_format: reference.source_format,
+            jpeg_metadata: Default::default(),
+        };
+        let data = crate::encode_png_lossless(&changed).unwrap();
+        let score = analysis.score(&changed.pixels).unwrap();
+        assert_eq!(
+            score.loss, 0.0,
+            "visual scores are not an exact sample comparison"
+        );
+        // The source has deliberately inefficient DEFLATE. A smaller candidate
+        // within the same score limits remains eligible at strength zero.
+        let mut source = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut source, 17, 13);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_deflate_compression(png::DeflateCompression::Level(0));
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(reference.rgba().unwrap().as_raw())
+                .unwrap();
+        }
+        let candidates = [
+            original(&reference, &analysis, &source).unwrap(),
+            Candidate {
+                id: "rounded-score-collision".into(),
+                parameters: Parameters::PngLossless,
+                bytes: data.len(),
+                data,
+                score,
+            },
+        ];
+        let strength = Strength::new(0).unwrap();
+        assert_eq!(
+            best(candidates.iter(), strength).unwrap().id,
+            "rounded-score-collision"
+        );
+        let selected = best(candidates.iter(), strength).unwrap();
+        let decoded = crate::decode_baseline(&selected.data).unwrap();
+        assert_ne!(decoded.pixels, reference.pixels);
+        assert_eq!(decoded.alpha, reference.alpha);
+        verify_transparency(
+            &reference,
+            &selected.data,
+            crate::resources::DEFAULT_MEMORY_BYTES,
+        )
+        .unwrap();
+        changed.alpha = Some(image::GrayImage::from_pixel(17, 13, image::Luma([0])));
+        let changed_bytes = crate::encode_png_lossless(&changed).unwrap();
+        assert!(
+            verify_transparency(
+                &reference,
+                &changed_bytes,
+                crate::resources::DEFAULT_MEMORY_BYTES
+            )
+            .is_err()
+        );
     }
     #[test]
     fn png_density_is_preserved_and_copy_is_idempotent() {

@@ -32,11 +32,7 @@ pub(super) fn run(args: Args) -> Result<(), Box<dyn Error>> {
         args.jobs,
     )?;
     let analysis = Analysis::for_reference(&reference, host_memory.budget_bytes)?;
-    let jobs = if strength.percent() == 0 {
-        Vec::new()
-    } else {
-        optimize::jobs(reference.source_format)?
-    };
+    let jobs = optimize::jobs(reference.source_format)?;
     let threads = plan.workers.min(jobs.len().max(1));
     if let Some(parent) = args.output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
@@ -149,6 +145,83 @@ pub(super) fn run(args: Args) -> Result<(), Box<dyn Error>> {
         args.output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod strength_tests {
+    use super::*;
+    use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn zero_strength_searches_png_jobs_and_preserves_all_samples() {
+        let root = std::env::temp_dir().join(format!(
+            "picoli-cli-zero-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        for transparent in [false, true] {
+            let pixels = RgbaImage::from_fn(16, 16, |x, y| {
+                let rgb = if (x + y) % 2 == 0 {
+                    [240, 30, 10]
+                } else {
+                    [10, 60, 220]
+                };
+                let alpha = if transparent {
+                    [0, 127, 255][(x % 3) as usize]
+                } else {
+                    255
+                };
+                Rgba([rgb[0], rgb[1], rgb[2], alpha])
+            });
+            let mut source = Vec::new();
+            image::codecs::png::PngEncoder::new_with_quality(
+                &mut source,
+                image::codecs::png::CompressionType::Uncompressed,
+                image::codecs::png::FilterType::NoFilter,
+            )
+            .write_image(pixels.as_raw(), 16, 16, ExtendedColorType::Rgba8)
+            .unwrap();
+            let input = root.join(format!("input-{transparent}.png"));
+            let output = root.join(format!("output-{transparent}"));
+            fs::write(&input, &source).unwrap();
+            run(Args {
+                optimize: true,
+                input,
+                output: output.clone(),
+                target: 65_000,
+                strength: 0,
+                jobs: 1,
+                memory_mib: Some(64),
+            })
+            .unwrap();
+            let selected = fs::read(output.join("selected.png")).unwrap();
+            assert!(selected.len() < source.len());
+            assert_eq!(
+                image::load_from_memory(&selected).unwrap().to_rgba8(),
+                pixels
+            );
+            assert_eq!(
+                fs::read(output.join("original-preserved.png")).unwrap(),
+                source
+            );
+            let report: serde_json::Value =
+                serde_json::from_slice(&fs::read(output.join("report.json")).unwrap()).unwrap();
+            assert_eq!(report["strength_percent"], 0);
+            assert!(
+                report["candidates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["id"] == "png-lossless")
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(test)]

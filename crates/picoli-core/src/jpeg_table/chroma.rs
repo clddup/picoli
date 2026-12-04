@@ -201,7 +201,7 @@ fn refine_impl(
     modes: &[bool],
     verify_decode: bool,
 ) -> Result<(), Error> {
-    if strength.percent() == 0 || r.source_format != "jpeg" || r.alpha.is_some() {
+    if r.source_format != "jpeg" || r.alpha.is_some() {
         return Ok(());
     }
     let Some(current) = quality::best(cs.iter(), strength) else {

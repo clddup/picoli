@@ -31,7 +31,7 @@ pub(crate) fn refine(
     candidates: &mut Vec<Candidate>,
     strength: Strength,
 ) -> Result<(), Error> {
-    if strength.percent() == 0 || reference.source_format != "png" {
+    if reference.source_format != "png" {
         return Ok(());
     }
     let Some(winner) = quality::best(candidates.iter(), strength) else {
@@ -170,7 +170,7 @@ mod tests {
         assert_eq!(candidates.len(), 2);
     }
     #[test]
-    fn strength_zero_and_insufficient_stage_budget_keep_old_bytes() {
+    fn strength_zero_optimizes_and_insufficient_stage_budget_keeps_old_bytes() {
         let input = source();
         let reference = crate::decode_baseline(&input).unwrap();
         let mut analysis = Analysis::for_reference(&reference, 128 * 1024 * 1024).unwrap();
@@ -183,8 +183,17 @@ mod tests {
             Strength::new(0).unwrap(),
         )
         .unwrap();
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].data, input);
+        assert_eq!(candidates.len(), 2);
+        let selected = quality::best(candidates.iter(), Strength::new(0).unwrap()).unwrap();
+        assert!(selected.bytes < input.len());
+        assert_eq!(
+            crate::decode_baseline(&selected.data)
+                .unwrap()
+                .rgba()
+                .unwrap(),
+            reference.rgba().unwrap()
+        );
+        let mut candidates = vec![quality::original(&reference, &analysis, &input).unwrap()];
         analysis.memory_budget_bytes = 1; // Directly exercise optional-stage admission.
         refine(
             &input,

@@ -291,14 +291,26 @@ fn actual_deflate_finisher_accepts_srgb_and_preserves_every_non_idat_chunk() {
 }
 
 #[test]
-fn zero_strength_and_original_helper_passthrough_remain_byte_exact() {
+fn zero_strength_preserves_samples_metadata_and_original_helper_is_byte_exact() {
     for intent in 0..=3 {
         for color in [2, 3, 6] {
             let source = fixture(color, Some(intent), Some(DENSITY));
-            let mut selected = compress(&source, Strength::new(0).unwrap()).unwrap();
-            assert!(matches!(selected.parameters, Parameters::Original { .. }));
-            assert_eq!(selected.data, source);
-            assert_eq!(selected.bytes, source.len());
+            let selected = compress(&source, Strength::new(0).unwrap()).unwrap();
+            assert!(selected.bytes <= source.len());
+            assert_eq!(of_kind(&selected.data, b"sRGB"), of_kind(&source, b"sRGB"));
+            assert_eq!(of_kind(&selected.data, b"pHYs"), of_kind(&source, b"pHYs"));
+            let reference = crate::decode_baseline(&source).unwrap();
+            assert_eq!(
+                crate::decode_baseline(&selected.data)
+                    .unwrap()
+                    .rgba()
+                    .unwrap(),
+                reference.rgba().unwrap()
+            );
+            let analysis =
+                Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES)
+                    .unwrap();
+            let mut selected = original(&reference, &analysis, &source).unwrap();
             preserve_png_density(
                 &fixture(color, Some(3 - intent), Some(OTHER_DENSITY)),
                 &mut selected,
@@ -340,9 +352,11 @@ fn invalid_ancillary_values_lengths_and_crcs_are_not_promoted_to_valid_metadata(
         // The existing decoder, not this metadata copier, owns the input
         // contract: an ancillary chunk may be ignored or rejected upstream.
         if crate::decode_baseline(&source).is_ok() {
+            let zero = compress(&source, Strength::new(0).unwrap()).unwrap();
+            assert!(zero.bytes <= source.len());
             assert_eq!(
-                compress(&source, Strength::new(0).unwrap()).unwrap().data,
-                source
+                crate::decode_baseline(&zero.data).unwrap().rgba().unwrap(),
+                crate::decode_baseline(&source).unwrap().rgba().unwrap()
             );
             let selected = compress(&source, Strength::default()).unwrap();
             assert!(!matches!(selected.parameters, Parameters::Original { .. }));

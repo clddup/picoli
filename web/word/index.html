@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080c15">
+  <meta name="description" content="Picoli Word 文档减重。只压缩 DOCX 内的 JPG、PNG，原位放回；文档不上传。">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <title>Picoli · Word 文档减重</title>
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../styles.css">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body class="word-page">
+  <div class="ambient-grid" aria-hidden="true"></div>
+  <header class="site-header">
+    <a class="brand" href="../" aria-label="Picoli 图片压缩首页"><img src="../favicon.svg" width="36" height="36" alt=""><span>PICOLI<span class="brand-dot">_</span></span></a>
+    <nav aria-label="主导航"><a href="../">图片压缩</a><span class="nav-current" aria-current="page"><span class="nav-dot"></span>Word 压缩</span><a class="source-link" href="https://github.com/clddup/picoli" target="_blank" rel="noopener noreferrer">SOURCE CODE ↗</a></nav>
+  </header>
+  <main>
+    <section class="intro word-intro" aria-labelledby="headline">
+      <div class="intro-text">
+        <p class="eyebrow"><span></span>LOCAL DOCUMENT OPTIMIZER</p>
+        <h1 id="headline">文档减重。<span>图片原位归还。</span></h1>
+        <p class="intro-copy">取出 Word 里的 JPG / PNG，压缩后放回原位置。<br>不重建文档，不改写正文、样式和图片引用。</p>
+        <div class="intro-tags"><span>DOCX ONLY</span><span>RUST / WASM</span><span>NO UPLOAD</span></div>
+      </div>
+      <div class="word-principle" aria-label="处理流程"><span class="word-file-symbol" aria-hidden="true">W</span><div><strong>只动图片，不动文档结构</strong><p>DOCX → word/media/ → 压缩 → 原位替换</p><span class="word-local"><i class="status-dot"></i>全部在你的浏览器中完成</span></div></div>
+    </section>
+    <div class="workspace-bar"><span><i></i>WORKSPACE <b>/ 文档处理终端</b></span><span class="supported-formats">WORD<span>/</span>DOCX</span></div>
+    <div class="workspace">
+      <section class="queue-panel panel" aria-labelledby="queue-heading">
+        <div class="panel-heading"><div class="heading-label"><span class="panel-number">01</span><h2 id="queue-heading">文档队列</h2><span id="file-count" class="count">0</span></div><button id="clear" class="text-button" disabled>清空</button></div>
+        <input id="file-input" type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" multiple hidden>
+        <button id="drop-zone" class="drop-zone" type="button"><span class="drop-reticle" aria-hidden="true"></span><span class="word-upload-symbol" aria-hidden="true">W<span>↓</span></span><strong>拖入 Word，或<span class="choose-link">选择文档 ↗</span></strong><span class="drop-note">仅 .docx · 支持批量 · 大文档分批处理图片</span><span class="drop-caption" aria-hidden="true">DROP DOCUMENTS TO INITIALIZE</span></button>
+        <div class="settings"><div class="setting-label"><label for="strength">图片压缩强度 <span>STRENGTH</span></label><output id="strength-value" for="strength">50</output></div><input id="strength" class="strength-range" type="range" min="0" max="100" value="50" step="1" aria-describedby="strength-hint"><div class="strength-labels"><span>更少改动</span><button id="reset-strength" class="text-button" type="button">默认 50</button><span>更小体积</span></div><p id="strength-hint" class="setting-hint">沿用图片压缩器的画质约束，不缩小图片尺寸。强度 0 原文件返回。</p></div>
+        <div id="file-list" class="file-list" aria-label="Word 文档队列"></div>
+        <div id="empty-queue" class="empty-queue"><span class="terminal-prompt" aria-hidden="true">›</span><p>等待添加 Word 文档<span class="terminal-cursor" aria-hidden="true">_</span></p><span class="empty-line" aria-hidden="true"></span></div>
+        <div class="queue-actions"><div id="queue-summary" class="queue-summary" role="status" aria-live="polite">准备好，就开始。</div><div class="action-buttons"><button id="download-all" class="button button-secondary" disabled>打包下载</button><button id="start" class="button button-primary" disabled>开始压缩 ↗</button></div></div>
+      </section>
+      <aside class="preview-panel panel document-panel" aria-labelledby="detail-heading">
+        <div class="panel-heading"><div class="heading-label"><span class="panel-number">02</span><h2 id="detail-heading">文档详情</h2></div><span class="format-tag">DOCX</span></div>
+        <div id="document-empty" class="document-empty"><span class="document-outline" aria-hidden="true">W</span><h3>给文档里的图片减重</h3><p>选择一份 Word 文档，查看内嵌图片数量、处理进度与压缩结果。</p></div>
+        <div id="document-detail" class="document-detail" hidden>
+          <p class="document-eyebrow">SELECTED DOCUMENT</p><h3 id="document-name"></h3>
+          <dl class="document-metrics"><div><dt>原文档</dt><dd id="source-size">—</dd></div><div><dt>可处理图片</dt><dd id="image-count">—</dd></div><div><dt>输出文档</dt><dd id="result-size">—</dd></div><div><dt>体积减少</dt><dd id="saving">—</dd></div></dl>
+          <div class="document-progress"><div class="document-progress-label"><span id="progress-label">等待处理</span><span id="progress-count">0 / 0</span></div><progress id="document-progress" max="1" value="0" aria-label="文档内图片处理进度"></progress><p id="current-image"></p></div>
+          <p id="document-result" class="document-result" role="status"></p><p id="document-warning" class="document-warning" hidden></p>
+          <button id="download-document" class="button button-secondary" disabled>下载压缩后的 Word ↓</button>
+        </div>
+        <div class="document-boundaries"><h3>保留与边界</h3><p>只替换 word/media/ 内的 JPG、PNG。图片名称、格式和像素尺寸不变；正文、样式、图片引用及其他 ZIP 条目原样保留。</p><p>压不小或不支持的图片保留原样，最终文档不会比原文件更大。这里不渲染 Word 页面。</p><p>暂不支持旧版 .doc、加密文档、数字签名文档和宏文档。</p></div>
+      </aside>
+    </div>
+    <section class="bottom-notes" aria-label="使用说明"><p><span class="note-number">01</span>选择文档<span class="note-en">INPUT</span></p><span class="flow-line" aria-hidden="true"></span><p><span class="note-number">02</span>压缩内嵌图片<span class="note-en">PROCESS</span></p><span class="flow-line" aria-hidden="true"></span><p><span class="note-number">03</span>下载 Word<span class="note-en">EXPORT</span></p></section>
+    <p class="development-note">建议保留原始文档。图片压缩可能改变颜色与细节；文档主要由文字或已压缩图片组成时，体积可能不变。</p>
+  </main>
+  <footer><span class="footer-brand">PICOLI <span>/ LOCAL DOCUMENT COMPRESSION</span></span><div><a href="../">返回图片压缩</a><span class="footer-separator">/</span><a href="../LICENSE">GPL-3.0</a><a href="../THIRD-PARTY-NOTICES.md">第三方来源</a></div></footer>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <noscript>Picoli 需要启用 JavaScript 和 WebAssembly 才能在浏览器中处理文档。</noscript>
+</body>
+</html>

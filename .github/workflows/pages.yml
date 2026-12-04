@@ -84,11 +84,12 @@ jobs:
       - name: Check demo modules and tests
         run: |
           node --check scripts/build-site.mjs
-          for file in web/*.js web/pkg/picoli_wasm.js; do
+          for file in web/*.js web/word/*.js web/pkg/picoli_wasm.js; do
             node --input-type=module --check < "$file"
           done
-          node --test web/tests/*.test.mjs scripts/wasm-bench.test.mjs
+          node --test web/tests/*.test.mjs scripts/*.test.mjs
           node web/tests/wasm-smoke.mjs
+          node web/tests/docx-smoke.mjs
           node scripts/wasm-bench.mjs smoke
       - name: Assemble static site
         run: node scripts/build-site.mjs

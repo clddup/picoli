@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { copyFile, lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { versionPageAssets } from './site-html.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const dist = join(root, 'dist');
@@ -19,6 +20,11 @@ const webFiles = [
   'compress-worker.js',
   'files.js',
   'download.js',
+  'docx.js',
+  'docx-archive.js',
+  'word/index.html',
+  'word/app.js',
+  'word/styles.css',
   'favicon.svg',
   'pkg/picoli_wasm.js',
   'pkg/picoli_wasm_bg.wasm',
@@ -135,18 +141,14 @@ const assetDirectory = `assets/${gitSha}`;
 await rm(dist, { recursive: true, force: true });
 await mkdir(dist, { recursive: true });
 for (const [source, destination] of files) {
-  const target = source.startsWith('web/') && destination !== 'index.html'
+  const isPage = source.startsWith('web/') && destination.endsWith('.html');
+  const target = source.startsWith('web/') && !isPage
     ? join(assetDirectory, destination) : destination;
   const output = join(dist, target);
   await mkdir(dirname(output), { recursive: true });
-  if (destination === 'index.html') {
-    let html = await readFile(join(root, source), 'utf8');
-    for (const asset of ['styles.css', 'app.js', 'favicon.svg']) {
-      const relativeUrl = `./${asset}`;
-      if (!html.includes(`\"${relativeUrl}\"`)) throw new Error(`Missing HTML asset reference: ${asset}`);
-      html = html.replaceAll(`\"${relativeUrl}\"`, `\"./${assetDirectory}/${asset}\"`);
-    }
-    await writeFile(output, html);
+  if (isPage) {
+    const html = await readFile(join(root, source), 'utf8');
+    await writeFile(output, versionPageAssets(html, destination, gitSha));
   } else {
     await copyFile(join(root, source), output);
   }

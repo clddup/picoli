@@ -38,6 +38,20 @@ fn paeth(left: u8, up: u8, upper_left: u8) -> i16 {
     }
 }
 
+fn has_flat_runs(raw: &[u8], width: usize) -> bool {
+    let pixels = raw.len() / 3;
+    let stride = pixels.div_ceil(4096).max(1);
+    let (mut flat, mut samples) = (0usize, 0usize);
+    for i in (0..pixels).step_by(stride) {
+        let px = i * 3;
+        let same_left = i % width > 0 && raw[px..px + 3] == raw[px - 3..px];
+        let same_up = i >= width && raw[px..px + 3] == raw[px - width * 3..px - width * 3 + 3];
+        flat += usize::from(same_left || same_up);
+        samples += 1;
+    }
+    samples > 0 && flat * 2 >= samples
+}
+
 fn map_impl(
     reference: &Reference,
     step: u8,
@@ -59,6 +73,7 @@ fn map_impl(
     let stride = width * 3;
     let src_raw = source.as_raw();
     let alpha_raw = reference.alpha.as_ref().map(|a| a.as_raw().as_slice());
+    let preserve_flat = step > 1 && alpha_raw.is_none() && has_flat_runs(src_raw, width);
     let mut dst_raw = vec![0u8; src_raw.len()];
     let step_i16 = i16::from(step);
     let half_step = step_i16 / 2;
@@ -75,7 +90,11 @@ fn map_impl(
         for x in 0..width {
             let p_idx = y * width + x;
             let px = row_off + x * 3;
-            let rgb = if alpha_raw.is_some_and(|a| a[p_idx] == 0) {
+            let rgb = if alpha_raw.is_some_and(|a| a[p_idx] == 0)
+                || (preserve_flat
+                    && ((x > 0 && src_raw[px..px + 3] == src_raw[px - 3..px])
+                        || (y > 0 && src_raw[px..px + 3] == src_raw[px - stride..px - stride + 3])))
+            {
                 let r = src_raw[px];
                 let g = src_raw[px + 1];
                 let b = src_raw[px + 2];
@@ -351,6 +370,53 @@ mod tests {
         let image = RgbImage::from_raw(source.width(), source.height(), dst_raw)
             .ok_or(Error::Encoding("predictive RGB buffer mismatch".into()))?;
         Ok(Some(image))
+    }
+
+    #[test]
+    fn flat_runs_preserve_source_colors_without_exceeding_quantization_bounds() {
+        let reference = Reference {
+            pixels: RgbImage::from_fn(64, 64, |x, y| {
+                image::Rgb(if x < 40 {
+                    [234, 227, 216]
+                } else {
+                    [
+                        (x * 7 + y * 19) as u8,
+                        (y * 11 + x * 3) as u8,
+                        (x * 17 + y * 5) as u8,
+                    ]
+                })
+            }),
+            alpha: None,
+            source_format: "png",
+            jpeg_metadata: Default::default(),
+        };
+        assert!(has_flat_runs(reference.pixels.as_raw(), 64));
+        for step in 1..=16 {
+            let mapped = map(&reference, step).unwrap();
+            for (x, y, pixel) in reference.pixels.enumerate_pixels() {
+                let after = mapped.get_pixel(x, y);
+                if (x > 0 && pixel == reference.pixels.get_pixel(x - 1, y))
+                    || (y > 0 && pixel == reference.pixels.get_pixel(x, y - 1))
+                {
+                    assert_eq!(pixel, after);
+                }
+                for c in 0..3 {
+                    assert!(pixel[c].abs_diff(after[c]) <= step / 2);
+                }
+            }
+        }
+        let transparent = Reference {
+            alpha: Some(image::GrayImage::from_pixel(64, 64, image::Luma([127]))),
+            ..reference
+        };
+        for step in 1..=16 {
+            assert_eq!(
+                map(&transparent, step).unwrap(),
+                map_impl_original(&transparent, step, |_, _| true)
+                    .unwrap()
+                    .unwrap()
+            );
+        }
     }
 
     #[test]

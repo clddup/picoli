@@ -127,8 +127,15 @@ pub fn run_job(
         Job::Png { colors } => {
             let hist = palette::Histogram::new(reference, analysis);
             Ok(
-                match run_png_palette_job(reference, analysis, &hist, colors, limits, None)? {
+                match run_png_palette_job(reference, analysis, &hist, colors, limits, None, false)?
+                {
                     PaletteOutcome::Candidate(c) => Some(c),
+                    PaletteOutcome::Prepared(plan) => {
+                        let PreparedPalette { trial, palette, .. } = *plan;
+                        Some(encode_png_palette_trial(
+                            reference, analysis, trial, &palette,
+                        )?)
+                    }
                     PaletteOutcome::RejectedQuality | PaletteOutcome::PrunedSize => None,
                 },
             )
@@ -136,7 +143,27 @@ pub fn run_job(
     }
 }
 
+struct FastTrial {
+    fast_bytes: usize,
+    id: String,
+    coherence: u32,
+    exact: bool,
+    indices: Vec<u8>,
+    ordered_palette: Option<Vec<[u8; 3]>>,
+    order: &'static str,
+    sample_filter: &'static str,
+    reconstructed: Option<image::RgbImage>,
+    score: Score,
+}
+
+struct PreparedPalette {
+    trial: FastTrial,
+    palette: Vec<[u8; 3]>,
+    estimated_bytes: usize,
+}
+
 enum PaletteOutcome {
+    Prepared(Box<PreparedPalette>),
     Candidate(Candidate),
     RejectedQuality,
     PrunedSize,
@@ -149,6 +176,7 @@ fn run_png_palette_job(
     colors: usize,
     limits: Limits,
     best_png_bytes: Option<usize>,
+    defer_encoding: bool,
 ) -> Result<PaletteOutcome, Error> {
     if !(2..=256).contains(&colors) {
         return Err(Error::Argument("palette size must be 2..=256"));
@@ -162,20 +190,12 @@ fn run_png_palette_job(
     let pixels = reference.pixels.width() as usize * reference.pixels.height() as usize;
     let use_strip =
         reference.alpha.is_none() && pixels >= 1_048_576 && reference.pixels.height() >= 192;
-    struct FastTrial {
-        fast_bytes: usize,
-        id: String,
-        coherence: u32,
-        exact: bool,
-        indices: Vec<u8>,
-        reconstructed: Option<image::RgbImage>,
-        score: Score,
-    }
-    let exact = palette.len() >= 64;
+    let exact = palette.len() >= 64 || hist.protects_light_detail();
     let mut mapper = palette::Mapper::with_histogram(reference, hist, &palette, exact);
+    mapper.set_neighbor_ceiling(limits.pixel * 7.0);
     let mut eval_coherence =
         |coherence: u32, zero_nearest: &mut Option<Vec<u8>>| -> Result<Option<FastTrial>, Error> {
-            let (indices, reconstructed, score) = if let Some(context) = &opaque {
+            let (mut indices, reconstructed, score) = if let Some(context) = &opaque {
                 let nearest_ref = if exact && coherence > 0 {
                     zero_nearest.as_deref()
                 } else {
@@ -186,7 +206,7 @@ fn run_png_palette_job(
                 else {
                     return Ok(None);
                 };
-                if exact && coherence == 0 {
+                if exact && coherence == 0 && !hist.protects_light_detail() {
                     *zero_nearest = Some(indices.clone());
                 }
                 (indices, None, score)
@@ -197,10 +217,24 @@ fn run_png_palette_job(
                 };
                 (indices, Some(reconstructed), score)
             };
-            let fast_bytes = if use_strip {
+            let (ordered_palette, order, sample_filter) = if hist.protects_light_detail() {
+                let (arranged, order, filter) = crate::reorder::prepare_opaque_order(
+                    &mut indices,
+                    &palette,
+                    reference.pixels.width(),
+                    reference.pixels.height(),
+                )?;
+                (Some(arranged), order, filter)
+            } else {
+                (None, "as_generated", "auto")
+            };
+            let encoding_palette = ordered_palette.as_deref().unwrap_or(&palette);
+            let fast_bytes = if hist.protects_light_detail() {
+                0
+            } else if use_strip {
                 palette::strip_price_indexed(
                     &indices,
-                    &palette,
+                    encoding_palette,
                     reference.pixels.width(),
                     reference.pixels.height(),
                 )?
@@ -208,7 +242,7 @@ fn run_png_palette_job(
                 let (fast_data, _) = palette::encode_for_reference_with(
                     reference,
                     &indices,
-                    &palette,
+                    encoding_palette,
                     reconstructed.as_ref(),
                     true,
                 )?;
@@ -225,36 +259,56 @@ fn run_png_palette_job(
                 coherence,
                 exact,
                 indices,
+                ordered_palette,
+                order,
+                sample_filter,
                 reconstructed,
                 score,
             }))
         };
 
     let mut zero_nearest: Option<Vec<u8>> = None;
-    let Some(base_trial) = eval_coherence(0, &mut zero_nearest)? else {
-        return Ok(PaletteOutcome::RejectedQuality);
-    };
-    let mut best_trial = base_trial;
-    if palette.len() > 1 {
-        // Bounded coarse search: final size and quality need not be monotone.
-        // Do not add a second search after the selected candidate is finished.
-        const GRID: [u32; 6] = [64, 256, 1024, 2048, 4096, 8192];
-        let mut low = 0usize;
-        let mut high = GRID.len();
-        while low < high {
-            let mid = (low + high) / 2;
-            if let Some(trial) = eval_coherence(GRID[mid], &mut zero_nearest)? {
-                if (trial.fast_bytes, &trial.id) < (best_trial.fast_bytes, &best_trial.id) {
-                    best_trial = trial;
+    let trial = if hist.protects_light_detail() {
+        // A local error ceiling and content-specific index layout share one spatial
+        // trial; keep existing global/tile scoring and nearest-only fallback.
+        // avoid a separate complete nearest-color mapping/scoring/encoding pass.
+        // Retain the nearest-only fallback if a local/global score rejects it.
+        let coherence = (limits.pixel * 16.0).min(8192.0) as u32;
+        if let Some(trial) = eval_coherence(coherence, &mut zero_nearest)? {
+            trial
+        } else if coherence > 0 {
+            let Some(trial) = eval_coherence(0, &mut zero_nearest)? else {
+                return Ok(PaletteOutcome::RejectedQuality);
+            };
+            trial
+        } else {
+            return Ok(PaletteOutcome::RejectedQuality);
+        }
+    } else {
+        let Some(base_trial) = eval_coherence(0, &mut zero_nearest)? else {
+            return Ok(PaletteOutcome::RejectedQuality);
+        };
+        let mut best_trial = base_trial;
+        if palette.len() > 1 {
+            // Existing bounded coarse search is unchanged for other images.
+            const GRID: [u32; 6] = [64, 256, 1024, 2048, 4096, 8192];
+            let mut low = 0usize;
+            let mut high = GRID.len();
+            while low < high {
+                let mid = (low + high) / 2;
+                if let Some(trial) = eval_coherence(GRID[mid], &mut zero_nearest)? {
+                    if (trial.fast_bytes, &trial.id) < (best_trial.fast_bytes, &best_trial.id) {
+                        best_trial = trial;
+                    }
+                    low = mid + 1;
+                } else {
+                    high = mid;
                 }
-                low = mid + 1;
-            } else {
-                high = mid;
             }
         }
-    }
-    let trial = best_trial;
-    if let Some(best_known) = best_png_bytes {
+        best_trial
+    };
+    if let Some(best_known) = best_png_bytes.filter(|_| !hist.protects_light_detail()) {
         let estimated_fast = if use_strip {
             trial
                 .fast_bytes
@@ -267,30 +321,94 @@ fn run_png_palette_job(
             return Ok(PaletteOutcome::PrunedSize);
         }
     }
-    let (data, filter) = palette::encode_for_reference_with(
-        reference,
-        &trial.indices,
-        &palette,
-        trial.reconstructed.as_ref(),
-        false,
-    )?;
-    Ok(PaletteOutcome::Candidate(Candidate {
-        id: trial.id,
-        parameters: Parameters::Png {
-            colors: palette.len(),
-            coherence: trial.coherence,
-            filter,
-            mapping: if trial.exact {
-                "exact_cell_bounds"
+    if defer_encoding && trial.sample_filter != "auto" {
+        let arranged = trial.ordered_palette.as_deref().unwrap_or(&palette);
+        let estimated_bytes = palette::final_indexed_preview_price(
+            &trial.indices,
+            arranged,
+            reference.pixels.width(),
+            reference.pixels.height(),
+            analysis.memory_budget_bytes,
+        )?;
+        return Ok(PaletteOutcome::Prepared(Box::new(PreparedPalette {
+            trial,
+            palette: palette.clone(),
+            estimated_bytes,
+        })));
+    }
+    Ok(PaletteOutcome::Candidate(encode_png_palette_trial(
+        reference, analysis, trial, &palette,
+    )?))
+}
+
+fn encode_png_palette_trial(
+    reference: &Reference,
+    analysis: &Analysis,
+    trial: FastTrial,
+    palette: &[[u8; 3]],
+) -> Result<Candidate, Error> {
+    let (data, filter) = if trial.sample_filter != "auto" {
+        palette::encode_fixed_indexed(
+            &trial.indices,
+            trial.ordered_palette.as_deref().unwrap_or(palette),
+            reference.pixels.width(),
+            reference.pixels.height(),
+            trial.sample_filter,
+        )?
+    } else {
+        palette::encode_for_reference_with(
+            reference,
+            &trial.indices,
+            trial.ordered_palette.as_deref().unwrap_or(palette),
+            trial.reconstructed.as_ref(),
+            false,
+        )?
+    };
+    let mut data = data;
+    let mut packed_info = None;
+    if trial.sample_filter != "auto" {
+        let filtered_size = trial
+            .indices
+            .len()
+            .saturating_add(reference.pixels.height() as usize);
+        let level = if filtered_size <= 512 * 1024 { 12 } else { 10 };
+        if let Some(packed) =
+            crate::png_deflate::candidate_with_level(&data, analysis.memory_budget_bytes, level)?
+        {
+            let policy = if level == 10 {
+                "libdeflate10_v1"
             } else {
-                "cell_two_nearest"
-            },
-            palette_order: "as_generated",
+                "libdeflate12_v1"
+            };
+            packed_info = Some((policy, packed.zlib_bytes));
+            data = packed.data;
+        }
+    }
+    Ok(Candidate {
+        id: if packed_info.is_some() {
+            format!("{}-direct-packed", trial.id)
+        } else {
+            trial.id
+        },
+        parameters: if let Some((policy, zlib_bytes)) = packed_info {
+            Parameters::PngDeflatePacked { policy, zlib_bytes }
+        } else {
+            Parameters::Png {
+                colors: palette.len(),
+                coherence: trial.coherence,
+                filter,
+                mapping: if trial.exact {
+                    "exact_cell_bounds"
+                } else {
+                    "cell_two_nearest"
+                },
+                palette_order: trial.order,
+            }
         },
         bytes: data.len(),
         data,
         score: trial.score,
-    }))
+    })
 }
 
 /// Reorder only the winning filtered indexed PNG, retaining its exact pixels.
@@ -737,6 +855,9 @@ pub fn compress_with_budget(
         // predictive probes before final libdeflate packing.
         let mut best_png_bytes: Option<usize> = None;
         let mut covered_all_bins = false;
+        let defer_palette =
+            hist.protects_light_detail() && pixels >= 2_000_000 && reference.pixels.height() >= 192;
+        let mut prepared_best: Option<Box<PreparedPalette>> = None;
         let palette_sizes: &[usize] = if pixels >= 2_000_000 {
             &[256, 128, 64, 32, 16, 12, 8, 4]
         } else {
@@ -751,16 +872,38 @@ pub fn compress_with_budget(
             if colors >= hist.bin_count() {
                 covered_all_bins = true;
             }
-            match run_png_palette_job(&reference, &analysis, &hist, colors, limits, best_png_bytes)?
-            {
+            match run_png_palette_job(
+                &reference,
+                &analysis,
+                &hist,
+                colors,
+                limits,
+                best_png_bytes,
+                defer_palette,
+            )? {
                 PaletteOutcome::Candidate(mut c) => {
                     preserve_png_density(source, &mut c)?;
                     best_png_bytes = Some(best_png_bytes.map_or(c.bytes, |b| b.min(c.bytes)));
                     candidates.push(c);
                 }
+                PaletteOutcome::Prepared(plan) => {
+                    if prepared_best
+                        .as_ref()
+                        .is_none_or(|best| plan.estimated_bytes < best.estimated_bytes)
+                    {
+                        prepared_best = Some(plan);
+                    }
+                }
                 PaletteOutcome::PrunedSize => {}
                 PaletteOutcome::RejectedQuality => break,
             }
+        }
+        if let Some(plan) = prepared_best {
+            let PreparedPalette { trial, palette, .. } = *plan;
+            let mut c = encode_png_palette_trial(&reference, &analysis, trial, &palette)?;
+            preserve_png_density(source, &mut c)?;
+            best_png_bytes = Some(best_png_bytes.map_or(c.bytes, |b| b.min(c.bytes)));
+            candidates.push(c);
         }
         if let Some(mut c) =
             predictive::search_bounded_with_target(&reference, &analysis, limits, best_png_bytes)?
@@ -936,6 +1079,57 @@ mod ratio_tests;
 mod tests {
     use super::*;
     #[test]
+    fn prepared_palette_encodes_once_without_changing_its_verified_score() {
+        let reference = Reference {
+            pixels: image::RgbImage::from_fn(131, 97, |x, y| {
+                if x < 17 && y < 4 {
+                    image::Rgb([(x * 13) as u8, (80 + x * 7) as u8, (100 - x * 3) as u8])
+                } else {
+                    image::Rgb([240 + ((x / 4 * 5 + y / 4 * 3) % 15) as u8; 3])
+                }
+            }),
+            alpha: None,
+            source_format: "png",
+            jpeg_metadata: Default::default(),
+        };
+        let budget = crate::resources::DEFAULT_MEMORY_BYTES;
+        let analysis = Analysis::for_reference(&reference, budget).unwrap();
+        let hist = palette::Histogram::new(&reference, &analysis);
+        assert!(hist.protects_light_detail());
+        let prepared = match run_png_palette_job(
+            &reference,
+            &analysis,
+            &hist,
+            256,
+            Strength::default().limits(),
+            None,
+            true,
+        )
+        .unwrap()
+        {
+            PaletteOutcome::Prepared(plan) => plan,
+            _ => panic!("expected a deferred opaque palette"),
+        };
+        assert!(prepared.estimated_bytes > 0 && prepared.estimated_bytes < usize::MAX);
+        let expected = prepared.trial.score.clone();
+        let PreparedPalette { trial, palette, .. } = *prepared;
+        let candidate = encode_png_palette_trial(&reference, &analysis, trial, &palette).unwrap();
+        assert!(matches!(
+            candidate.parameters,
+            Parameters::PngDeflatePacked {
+                policy: "libdeflate12_v1",
+                ..
+            }
+        ));
+        let actual = crate::decode_with_budget(&candidate.data, budget).unwrap();
+        assert_eq!(actual.alpha, reference.alpha);
+        assert_eq!(actual.pixels.dimensions(), reference.pixels.dimensions());
+        let score = analysis.score(&actual.pixels).unwrap();
+        assert!((score.loss - expected.loss).abs() < 1e-9);
+        assert!(Strength::default().limits().accepts(&score));
+    }
+
+    #[test]
     fn optional_strength_defaults_and_limits_are_monotonic() {
         assert_eq!(Strength::default().percent(), 50);
         assert!(Strength::new(101).is_err());
@@ -1087,6 +1281,47 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn light_detail_spatial_rejection_keeps_the_nearest_only_fallback() {
+        let reference = Reference {
+            pixels: image::RgbImage::from_fn(127, 97, |x, _| {
+                let shade = if x % 8 == 3 {
+                    if x < 64 { 250 } else { 246 }
+                } else {
+                    254
+                };
+                image::Rgb([shade; 3])
+            }),
+            alpha: None,
+            source_format: "png",
+            jpeg_metadata: Default::default(),
+        };
+        let analysis =
+            Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES).unwrap();
+        let hist = palette::Histogram::new(&reference, &analysis);
+        assert!(hist.protects_light_detail());
+        let limits = Limits {
+            pixel: 64.0,
+            edge: 0.0,
+            tile: 512.0,
+        };
+        let candidate =
+            match run_png_palette_job(&reference, &analysis, &hist, 256, limits, None, false)
+                .unwrap()
+            {
+                PaletteOutcome::Candidate(candidate) => candidate,
+                _ => panic!("nearest-only exact fallback was lost"),
+            };
+        assert!(matches!(
+            candidate.parameters,
+            Parameters::Png { coherence: 0, .. }
+        ));
+        assert_eq!(
+            crate::decode_baseline(&candidate.data).unwrap().pixels,
+            reference.pixels
+        );
+    }
+
     #[test]
     fn png_density_is_preserved_and_copy_is_idempotent() {
         let mut bytes = Vec::new();

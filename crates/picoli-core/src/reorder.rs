@@ -260,3 +260,112 @@ mod tests {
         }
     }
 }
+
+pub(crate) fn prepare_opaque_order(
+    indices: &mut [u8],
+    colors: &[[u8; 3]],
+    width: u32,
+    height: u32,
+) -> Result<(Vec<[u8; 3]>, &'static str, &'static str), Error> {
+    let count = colors.len();
+    if height < 16 || count < 17 {
+        return Ok((colors.to_vec(), "direct-original", "auto"));
+    }
+    let w = width as usize;
+    let mut frequency = vec![0u64; count];
+    let mut edges = vec![0u64; count * count];
+    for (i, &a) in indices.iter().enumerate() {
+        frequency[usize::from(a)] += 1;
+        if !i.is_multiple_of(w) {
+            let b = indices[i - 1];
+            if a != b {
+                edges[usize::from(a) * count + usize::from(b)] += 1;
+                edges[usize::from(b) * count + usize::from(a)] += 1;
+            }
+        }
+        if i >= w {
+            let b = indices[i - w];
+            if a != b {
+                edges[usize::from(a) * count + usize::from(b)] += 1;
+                edges[usize::from(b) * count + usize::from(a)] += 1;
+            }
+        }
+    }
+    let mut order = Vec::with_capacity(count);
+    let mut seen = vec![false; count];
+    let mut next = (0..count)
+        .max_by_key(|&i| (frequency[i], std::cmp::Reverse(i)))
+        .unwrap();
+    for _ in 0..count {
+        order.push(next);
+        seen[next] = true;
+        if let Some(candidate) = (0..count)
+            .filter(|&i| !seen[i])
+            .max_by_key(|&i| (edges[next * count + i], frequency[i], std::cmp::Reverse(i)))
+        {
+            next = candidate;
+        }
+    }
+
+    let mut inverse = vec![0u8; count];
+    let mut arranged = Vec::with_capacity(count);
+    for (new, &old) in order.iter().enumerate() {
+        inverse[old] = new as u8;
+        arranged.push(colors[old]);
+    }
+    for index in indices {
+        *index = inverse[usize::from(*index)];
+    }
+    Ok((arranged, "direct-adjacency", "none"))
+}
+
+#[cfg(test)]
+mod opaque_order_tests {
+    use super::*;
+    #[test]
+    fn adjacency_order_preserves_every_pixel_and_anchors_the_dominant_index() {
+        for count in [17usize, 32, 128, 256] {
+            let colors: Vec<_> = (0..count)
+                .map(|i| [(i * 17) as u8, (i * 31) as u8, (i * 73) as u8])
+                .collect();
+            let mut indices: Vec<_> = (0..131 * 31)
+                .map(|i| {
+                    if i % 4 != 0 {
+                        (count - 1) as u8
+                    } else {
+                        ((i * 19) % count) as u8
+                    }
+                })
+                .collect();
+            let original = indices.clone();
+            let (ordered, order, filter) =
+                prepare_opaque_order(&mut indices, &colors, 131, 31).unwrap();
+            assert_eq!(order, "direct-adjacency");
+            assert_eq!(filter, "none");
+            assert_eq!(ordered[0], colors[count - 1]);
+            for (&before, &after) in original.iter().zip(&indices) {
+                assert_eq!(colors[usize::from(before)], ordered[usize::from(after)]);
+            }
+            let (bytes, _) =
+                palette::encode_fixed_indexed(&indices, &ordered, 131, 31, filter).unwrap();
+            let decoded = decode(&bytes).unwrap().unwrap();
+            for (&before, &after) in original.iter().zip(&decoded.indices) {
+                assert_eq!(
+                    colors[usize::from(before)],
+                    decoded.colors[usize::from(after)]
+                );
+                assert_eq!(decoded.alpha[usize::from(after)], 255);
+            }
+        }
+    }
+    #[test]
+    fn small_palettes_keep_the_packed_depth_path() {
+        let colors = [[250; 3], [254; 3]];
+        let mut indices: Vec<_> = (0..64 * 32).map(|i| (i % 2) as u8).collect();
+        let original = indices.clone();
+        let (ordered, _, filter) = prepare_opaque_order(&mut indices, &colors, 64, 32).unwrap();
+        assert_eq!(filter, "auto");
+        assert_eq!(ordered, colors);
+        assert_eq!(indices, original);
+    }
+}

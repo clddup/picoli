@@ -10,6 +10,7 @@ struct Bin {
     rgb: [u8; 3],
     value: [i32; 3],
     weight: u64,
+    seed_weight: u64,
 }
 
 fn key(rgb: [u8; 3]) -> usize {
@@ -18,19 +19,97 @@ fn key(rgb: [u8; 3]) -> usize {
         | (usize::from(rgb[2]) >> 3)
 }
 
+// Detect dense low-contrast detail using at most 4096 samples. This deliberately
+// examines pixels, not filenames or document identity, and leaves real Alpha on
+// its existing path. Jitter avoids aliasing periodic lines on power-of-two pages.
+fn light_detail(reference: &Reference, analysis: &Analysis) -> bool {
+    if reference.alpha.is_some() {
+        return false;
+    }
+    let width = reference.pixels.width() as usize;
+    let pixels = analysis.colors.len();
+    let raw = reference.pixels.as_raw();
+    let bright = |i: usize| {
+        let p = i * 3;
+        let low = raw[p].min(raw[p + 1]).min(raw[p + 2]);
+        let high = raw[p].max(raw[p + 1]).max(raw[p + 2]);
+        low >= 208 && high - low <= 48
+    };
+    let (mut samples, mut lights, mut faint, mut flat) = (0usize, 0usize, 0usize, 0usize);
+    let stride = pixels.div_ceil(4096).max(1);
+    let mut jitter = 0x5049434fu32;
+    for start in (0..pixels).step_by(stride) {
+        jitter ^= jitter << 13;
+        jitter ^= jitter >> 17;
+        jitter ^= jitter << 5;
+        let i = start + jitter as usize % stride.min(pixels - start);
+        samples += 1;
+        if !bright(i) {
+            continue;
+        }
+        lights += 1;
+        let p = i * 3;
+        if !i.is_multiple_of(width)
+            && i >= width
+            && raw[p..p + 3] == raw[p - 3..p]
+            && raw[p..p + 3] == raw[p - width * 3..p - width * 3 + 3]
+        {
+            flat += 1;
+        }
+        let y = analysis.colors.at(i)[0];
+        let mut detail = false;
+        if !i.is_multiple_of(width) && bright(i - 1) {
+            detail |= (2..=16).contains(&(y - analysis.colors.at(i - 1)[0]).abs());
+        }
+        if i >= width && bright(i - width) {
+            detail |= (2..=16).contains(&(y - analysis.colors.at(i - width)[0]).abs());
+        }
+        faint += usize::from(detail);
+    }
+    samples > 0 && lights * 2 >= samples && faint * 20 >= samples && flat * 5 >= samples
+}
+
+fn training_key(rgb: [u8; 3], protect: bool) -> usize {
+    if protect && rgb.iter().all(|&channel| channel >= 224) {
+        {
+            let [y, co, cg] = color(rgb);
+            let d = 255 - y;
+            let band = if d <= 2 {
+                0
+            } else if d <= 7 {
+                1
+            } else if d <= 15 {
+                2
+            } else {
+                3
+            };
+            32768 + band * 9 + ((co + 48) as usize / 32) * 3 + ((cg + 48) as usize / 32)
+        }
+    } else {
+        key(rgb)
+    }
+}
+
 pub(crate) struct Histogram {
     bins: Vec<Bin>,
     seen: Vec<u16>,
     cache_has_reuse: bool,
+    seeds_256: std::sync::OnceLock<Vec<[u8; 3]>>,
+    protect_light_detail: bool,
 }
 
 impl Histogram {
+    pub(crate) fn protects_light_detail(&self) -> bool {
+        self.protect_light_detail
+    }
+
     pub(crate) fn bin_count(&self) -> usize {
         self.bins.len()
     }
 
     pub(crate) fn new(reference: &Reference, analysis: &Analysis) -> Self {
-        let mut buckets = vec![[0u64; 4]; 32768];
+        let protect_light_detail = light_detail(reference, analysis);
+        let mut buckets = vec![[0u64; 4]; 32768 + if protect_light_detail { 36 } else { 0 }];
         let mut seen = Vec::new();
         let mut visited = vec![false; 32768];
         let raw = reference.pixels.as_raw();
@@ -43,8 +122,14 @@ impl Histogram {
                 visited[k] = true;
                 seen.push(k as u16);
             }
-            let weight = u64::from(w) * alpha.map_or(1, |a| u64::from(a[i]));
-            let bucket = &mut buckets[k];
+            let protect_weight =
+                if protect_light_detail && w <= 2 && rgb.iter().all(|&channel| channel >= 224) {
+                    4
+                } else {
+                    1
+                };
+            let weight = u64::from(w) * alpha.map_or(1, |a| u64::from(a[i])) * protect_weight;
+            let bucket = &mut buckets[training_key(rgb, protect_light_detail && w <= 2)];
             bucket[3] += weight;
             bucket[0] += u64::from(rgb[0]) * weight;
             bucket[1] += u64::from(rgb[1]) * weight;
@@ -59,6 +144,7 @@ impl Histogram {
                     rgb,
                     value: color(rgb),
                     weight: b[3],
+                    seed_weight: b[3].isqrt().max(1),
                 }
             })
             .collect();
@@ -67,6 +153,8 @@ impl Histogram {
             bins,
             seen,
             cache_has_reuse,
+            seeds_256: std::sync::OnceLock::new(),
+            protect_light_detail,
         }
     }
 }
@@ -76,11 +164,7 @@ pub(crate) fn train(reference: &Reference, analysis: &Analysis, count: usize) ->
     train_from_histogram(&hist, count)
 }
 
-pub(crate) fn train_from_histogram(hist: &Histogram, count: usize) -> Vec<[u8; 3]> {
-    let bins = &hist.bins;
-    if bins.is_empty() {
-        return vec![[0, 0, 0]];
-    }
+fn farthest_seeds(bins: &[Bin], count: usize) -> Vec<[u8; 3]> {
     // Deterministic farthest-point seeds with tempered population weighting.
     // Pure population medians can spend all small-palette slots on neutrals and
     // merge rare saturated colors (e.g. a red stamp) into the background.
@@ -99,13 +183,36 @@ pub(crate) fn train_from_histogram(hist: &Histogram, count: usize) -> Vec<[u8; 3
         let next = bins
             .iter()
             .enumerate()
-            .max_by_key(|&(i, bin)| (nearest[i] * bin.weight.isqrt().max(1), std::cmp::Reverse(i)))
+            .max_by_key(|&(i, bin)| (nearest[i] * bin.seed_weight, std::cmp::Reverse(i)))
             .map_or(0, |(i, _)| i);
         if nearest[next] == 0 {
             break;
         }
         palette.push(bins[next].rgb);
     }
+    palette
+}
+
+pub(crate) fn train_from_histogram(hist: &Histogram, count: usize) -> Vec<[u8; 3]> {
+    let bins = &hist.bins;
+    if bins.is_empty() {
+        return vec![[0, 0, 0]];
+    }
+    // The farthest-point sequence does not depend on the requested final count.
+    // Production probes 256 first; reuse its seed prefix, never its refined colors.
+    let mut palette = if count == 256 {
+        hist.seeds_256
+            .get_or_init(|| farthest_seeds(bins, count))
+            .clone()
+    } else if let Some(seeds) = hist
+        .seeds_256
+        .get()
+        .filter(|seeds| seeds.len() >= count.min(bins.len()).max(1))
+    {
+        seeds[..count.min(bins.len()).max(1)].to_vec()
+    } else {
+        farthest_seeds(bins, count)
+    };
     // Refine on the weighted histogram, not on every pixel for every iteration.
     for _ in 0..5 {
         let values: Vec<_> = palette.iter().copied().map(color).collect();
@@ -152,6 +259,8 @@ pub(crate) struct Mapper<'a> {
     // Direct-mapped, bounded cache of exact RGB nearest colors. Transparent
     // inputs keep the original all-candidate path to preserve alpha-rounding ties.
     nearest_cache: Vec<(u32, u8)>,
+    bounded_neighbors: bool,
+    neighbor_ceiling: [u64; 9],
 }
 
 fn cache_has_reuse(reference: &Reference) -> bool {
@@ -170,6 +279,12 @@ fn cache_has_reuse(reference: &Reference) -> bool {
 }
 
 impl<'a> Mapper<'a> {
+    // Bound only optional neighbor substitutions, never exclude the nearest
+    // color. Existing global and tile scoring remains authoritative.
+    pub(crate) fn set_neighbor_ceiling(&mut self, local_limit: f64) {
+        self.neighbor_ceiling = std::array::from_fn(|i| local_limit as u64 / i.max(1) as u64);
+    }
+
     pub(crate) fn new(reference: &Reference, palette: &'a [[u8; 3]], exact: bool) -> Self {
         let mut seen = Vec::new();
         let mut visited = vec![false; 32768];
@@ -190,8 +305,14 @@ impl<'a> Mapper<'a> {
         palette: &'a [[u8; 3]],
         exact: bool,
     ) -> Self {
-        let reuse = exact && reference.alpha.is_none() && hist.cache_has_reuse;
-        Self::from_seen(&hist.seen, palette, exact, reuse)
+        // A fine light cube has a bounded color domain even when the short
+        // reuse sample is cold. Keep the bounded cache for its single mapping pass.
+        let reuse = exact
+            && reference.alpha.is_none()
+            && (hist.cache_has_reuse || hist.protect_light_detail);
+        let mut mapper = Self::from_seen(&hist.seen, palette, exact, reuse);
+        mapper.bounded_neighbors = exact && hist.protect_light_detail;
+        mapper
     }
 
     fn from_seen(seen: &[u16], palette: &'a [[u8; 3]], exact: bool, reuse: bool) -> Self {
@@ -279,6 +400,8 @@ impl<'a> Mapper<'a> {
             } else {
                 Vec::new()
             },
+            bounded_neighbors: false,
+            neighbor_ceiling: std::array::from_fn(|i| 256 / i.max(1) as u64),
         }
     }
 
@@ -383,19 +506,33 @@ impl<'a> Mapper<'a> {
                         let w = u64::from(weights[i]);
                         let orig = analysis.colors.at(i);
                         let t_n = u64::from(has_left && n != left) + u64::from(has_up && n != up);
-                        let mut best = (distance(values[usize::from(n)], orig) * w + coh * t_n, n);
-                        if has_left && left != n {
+                        let nearest_error = distance(values[usize::from(n)], orig);
+                        let allowed = if self.bounded_neighbors {
+                            nearest_error.max(self.neighbor_ceiling[usize::from(weights[i])])
+                        } else {
+                            u64::MAX
+                        };
+                        let mut best = (nearest_error * w + coh * t_n, n);
+                        if has_left
+                            && left != n
+                            && distance(values[usize::from(left)], orig) <= allowed
+                        {
                             let t_l = u64::from(has_up && left != up);
                             best = best.min((
                                 distance(values[usize::from(left)], orig) * w + coh * t_l,
                                 left,
                             ));
                         }
-                        if has_up && up != n && (!has_left || up != left) {
+                        if has_up
+                            && up != n
+                            && (!has_left || up != left)
+                            && distance(values[usize::from(up)], orig) <= allowed
+                        {
                             let t_u = u64::from(has_left);
                             best = best
                                 .min((distance(values[usize::from(up)], orig) * w + coh * t_u, up));
                         }
+
                         best.1
                     };
                     indices.push(chosen);
@@ -510,14 +647,32 @@ impl<'a> Mapper<'a> {
             if i >= width {
                 mask[usize::from(up) / 64] |= 1 << (up % 64);
             }
+            let allowed = if self.bounded_neighbors {
+                let original = analysis.colors.at(i);
+                let mut nearest = u64::MAX;
+                for (word, mut bits) in mask.into_iter().enumerate() {
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        nearest = nearest.min(distance(self.values[word * 64 + bit], original));
+                    }
+                }
+                nearest.max(self.neighbor_ceiling[usize::from(analysis.weights[i])])
+            } else {
+                u64::MAX
+            };
             let mut best = (u64::MAX, 0u8);
             for (word, mut bits) in mask.into_iter().enumerate() {
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
                     let index = (word * 64 + bit) as u8;
                     bits &= bits - 1;
-                    let mut error =
-                        distance(self.values[usize::from(index)], analysis.colors.at(i)) * weight;
+                    let raw_error =
+                        distance(self.values[usize::from(index)], analysis.colors.at(i));
+                    if raw_error > allowed {
+                        continue;
+                    }
+                    let mut error = raw_error * weight;
                     if let Some(alpha) = &reference.alpha {
                         let a = u64::from(alpha.as_raw()[i]);
                         error = error * a * a / (255 * 255);
@@ -1001,12 +1156,18 @@ fn encode_data_with(
         // final candidate generation uses level 4 (followed by libdeflate packing).
         let preview_level = if fast { 1 } else { 4 };
         let stride = data.len() / height as usize;
-        let mut preview = Vec::with_capacity(stride * 48);
-        for start in [0, (height as usize - 16) / 2, height as usize - 16] {
+        let strips = if !fast && u64::from(width) * u64::from(height) >= 1_048_576 {
+            8
+        } else {
+            3
+        };
+        let mut preview = Vec::with_capacity(stride * 16 * strips);
+        for index in 0..strips {
+            let start = index * (height as usize - 16) / (strips - 1);
             preview.extend_from_slice(&data[start * stride..(start + 16) * stride]);
         }
         let preview_layout = PngLayout {
-            height: 48,
+            height: (16 * strips) as u32,
             ..layout
         };
         let mut ranked = Vec::with_capacity(FILTERS.len());
@@ -1474,4 +1635,394 @@ mod exact_tests {
         let decoded = crate::decode_baseline(&data).unwrap();
         assert_eq!(decoded.rgba().unwrap(), reference.rgba().unwrap());
     }
+}
+
+#[cfg(test)]
+mod seed_reuse_tests {
+    use super::*;
+    fn original_train_from_histogram(hist: &Histogram, count: usize) -> Vec<[u8; 3]> {
+        let bins = &hist.bins;
+        if bins.is_empty() {
+            return vec![[0, 0, 0]];
+        }
+        // Deterministic farthest-point seeds with tempered population weighting.
+        // Pure population medians can spend all small-palette slots on neutrals and
+        // merge rare saturated colors (e.g. a red stamp) into the background.
+        let first = bins
+            .iter()
+            .enumerate()
+            .max_by_key(|&(i, bin)| (bin.weight, std::cmp::Reverse(i)))
+            .map_or(0, |(i, _)| i);
+        let mut palette = vec![bins[first].rgb];
+        let mut nearest = vec![u64::MAX; bins.len()];
+        while palette.len() < count.min(bins.len()) {
+            let last = color(palette[palette.len() - 1]);
+            for (bin, error) in bins.iter().zip(&mut nearest) {
+                *error = (*error).min(distance(bin.value, last));
+            }
+            let next = bins
+                .iter()
+                .enumerate()
+                .max_by_key(|&(i, bin)| {
+                    (nearest[i] * bin.weight.isqrt().max(1), std::cmp::Reverse(i))
+                })
+                .map_or(0, |(i, _)| i);
+            if nearest[next] == 0 {
+                break;
+            }
+            palette.push(bins[next].rgb);
+        }
+        // Refine on the weighted histogram, not on every pixel for every iteration.
+        for _ in 0..5 {
+            let values: Vec<_> = palette.iter().copied().map(color).collect();
+            let mut sums = vec![[0u64; 4]; palette.len()];
+            for bin in bins {
+                let chosen = values
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(i, &v)| (distance(v, bin.value), i))
+                    .map_or(0, |(i, _)| i);
+                let sum = &mut sums[chosen];
+                for (c, channel) in sum[..3].iter_mut().enumerate() {
+                    *channel += u64::from(bin.rgb[c]) * bin.weight;
+                }
+                sum[3] += bin.weight;
+            }
+            let mut changed = false;
+            for (center, sum) in palette.iter_mut().zip(sums) {
+                if sum[3] > 0 {
+                    let new = std::array::from_fn(|c| ((sum[c] + sum[3] / 2) / sum[3]) as u8);
+                    changed |= *center != new;
+                    *center = new;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        palette.sort_unstable();
+        palette.dedup();
+        palette
+    }
+
+    #[test]
+    fn cached_training_matches_original_with_all_seed_counts_and_alpha_weights() {
+        for alpha_mode in 0..4 {
+            let reference = Reference {
+                pixels: RgbImage::from_fn(53, 47, |x, y| {
+                    image::Rgb([
+                        (x * 37 + y * 11) as u8,
+                        (y * 19 + x * 7) as u8,
+                        (x * 13 + y * 23) as u8,
+                    ])
+                }),
+                alpha: (alpha_mode > 0).then(|| {
+                    image::GrayImage::from_fn(53, 47, |x, y| {
+                        image::Luma([match alpha_mode {
+                            1 => 0,
+                            2 => ((x * 17 + y * 31) % 256) as u8,
+                            _ => 255,
+                        }])
+                    })
+                }),
+                source_format: "png",
+                jpeg_metadata: Default::default(),
+            };
+            let analysis =
+                Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES)
+                    .unwrap();
+            let hist = Histogram::new(&reference, &analysis);
+            for count in [16, 256, 128, 64, 32, 16, 12, 8, 6, 5, 4, 2, 1, 0, 256] {
+                assert_eq!(
+                    train_from_histogram(&hist, count),
+                    original_train_from_histogram(&hist, count),
+                    "count={count}, alpha={alpha_mode}"
+                );
+            }
+            for bin in &hist.bins {
+                assert_eq!(bin.seed_weight, bin.weight.isqrt().max(1));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod light_detail_tests {
+    use super::*;
+    #[test]
+    fn bright_pixel_noise_does_not_enable_the_flat_background_policy() {
+        let reference = Reference {
+            pixels: RgbImage::from_fn(67, 53, |x, y| {
+                image::Rgb([
+                    224 + ((x * 7 + y * 3) % 32) as u8,
+                    224 + ((x * 5 + y * 11) % 32) as u8,
+                    224 + ((x * 13 + y * 7) % 32) as u8,
+                ])
+            }),
+            alpha: None,
+            source_format: "png",
+            jpeg_metadata: Default::default(),
+        };
+        let a =
+            Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES).unwrap();
+        assert!(!light_detail(&reference, &a));
+    }
+    #[test]
+    fn indexed_preview_rejects_bad_dimensions_and_bounds_extremely_wide_rows() {
+        let colors = [[255; 3]];
+        let budget = crate::resources::DEFAULT_MEMORY_BYTES;
+        assert!(final_indexed_preview_price(&[], &colors, 0, 0, budget).is_err());
+        assert!(final_indexed_preview_price(&[0], &colors, 2, 1, budget).is_err());
+        let wide = vec![0; 600_000];
+        assert_eq!(
+            final_indexed_preview_price(&wide, &colors, 600_000, 1, budget).unwrap(),
+            usize::MAX
+        );
+    }
+    use crate::{analysis::opaque::OpaqueContext, quality::Strength};
+
+    fn faint_lines() -> Reference {
+        Reference {
+            pixels: RgbImage::from_fn(127, 97, |x, _| {
+                let shade = if x % 8 == 3 { 250 } else { 254 };
+                image::Rgb([shade; 3])
+            }),
+            alpha: None,
+            source_format: "png",
+            jpeg_metadata: Default::default(),
+        }
+    }
+
+    #[test]
+    fn detector_uses_dense_light_structure_not_plain_white_or_transparency() {
+        let mut reference = faint_lines();
+        let a =
+            Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES).unwrap();
+        assert!(light_detail(&reference, &a));
+        let hist = Histogram::new(&reference, &a);
+        assert!(hist.protects_light_detail());
+        assert_ne!(training_key([250; 3], true), training_key([254; 3], true));
+        assert_eq!(training_key([250; 3], false), training_key([254; 3], false));
+        reference.alpha = Some(image::GrayImage::from_pixel(127, 97, image::Luma([127])));
+        let a =
+            Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES).unwrap();
+        assert!(!light_detail(&reference, &a));
+        reference.alpha = None;
+        reference.pixels.fill(255);
+        let a =
+            Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES).unwrap();
+        assert!(!light_detail(&reference, &a));
+    }
+
+    #[test]
+    fn sampled_detection_does_not_alias_periodic_faint_lines() {
+        for (width, height) in [(512, 128), (1024, 64), (2048, 32)] {
+            for phase in 0..8 {
+                let reference = Reference {
+                    pixels: RgbImage::from_fn(width, height, |x, _| {
+                        image::Rgb([if x % 8 == phase { 250 } else { 254 }; 3])
+                    }),
+                    alpha: None,
+                    source_format: "png",
+                    jpeg_metadata: Default::default(),
+                };
+                let analysis =
+                    Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES)
+                        .unwrap();
+                assert!(
+                    light_detail(&reference, &analysis),
+                    "{width}x{height} phase={phase}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn protected_mapping_keeps_a_bounded_cache_when_the_reuse_sample_is_cold() {
+        let reference = faint_lines();
+        let analysis =
+            Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES).unwrap();
+        let mut hist = Histogram::new(&reference, &analysis);
+        assert!(hist.protects_light_detail());
+        hist.cache_has_reuse = false;
+        let palette = train_from_histogram(&hist, 32);
+        let mut mapper = Mapper::with_histogram(&reference, &hist, &palette, true);
+        assert_eq!(mapper.nearest_cache.len(), 65536);
+        let context = OpaqueContext::new(&analysis, Strength::default().limits()).unwrap();
+        let (_, score) = mapper
+            .map_scored_indices(&reference, &analysis, 0, None, &context)
+            .unwrap();
+        assert_eq!(score.loss, 0.0);
+    }
+
+    #[test]
+    fn bounded_neighbors_keep_edges_that_legacy_coherence_erases() {
+        let reference = Reference {
+            pixels: RgbImage::from_fn(127, 97, |x, _| {
+                image::Rgb([if x % 24 == 3 { 242 } else { 254 }; 3])
+            }),
+            alpha: None,
+            source_format: "png",
+            jpeg_metadata: Default::default(),
+        };
+        let analysis =
+            Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES).unwrap();
+        let hist = Histogram::new(&reference, &analysis);
+        assert!(hist.protects_light_detail());
+        let palette = train_from_histogram(&hist, 32);
+        let limits = Strength::default().limits();
+        let mut legacy = Mapper::new(&reference, &palette, true);
+        let (_, erased) = legacy.map(&reference, &analysis, 1024);
+        assert_ne!(erased, reference.pixels);
+        assert!(limits.accepts(&analysis.score(&erased).unwrap()));
+        let mut mapper = Mapper::with_histogram(&reference, &hist, &palette, true);
+        mapper.set_neighbor_ceiling(limits.pixel * 8.0);
+        let expected = mapper.map(&reference, &analysis, 1024);
+        assert_eq!(expected.1, reference.pixels);
+        let nearest = mapper.map(&reference, &analysis, 0).0;
+        let context = OpaqueContext::new(&analysis, limits).unwrap();
+        for reused in [None, Some(nearest.as_slice())] {
+            let (indices, score) = mapper
+                .map_scored_indices(&reference, &analysis, 1024, reused, &context)
+                .unwrap();
+            assert_eq!(indices, expected.0);
+            assert_eq!(score.loss, 0.0);
+        }
+        let strong = Strength::new(100).unwrap().limits();
+        mapper.set_neighbor_ceiling(strong.pixel * 8.0);
+        let (_, stronger) = mapper.map(&reference, &analysis, 8192);
+        assert_ne!(stronger, reference.pixels);
+        assert!(strong.accepts(&analysis.score(&stronger).unwrap()));
+    }
+
+    #[test]
+    fn compact_light_bins_cover_every_near_white_rgb_without_overflow() {
+        for r in 224..=255 {
+            for g in 224..=255 {
+                for b in 224..=255 {
+                    assert!((32768..32804).contains(&training_key([r, g, b], true)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_fast_and_generic_maps_agree_across_color_counts_and_reused_nearest() {
+        let reference = Reference {
+            pixels: RgbImage::from_fn(67, 53, |x, y| {
+                let x = x / 4;
+                let y = y / 4;
+                image::Rgb([
+                    224 + ((x * 7 + y * 3) % 32) as u8,
+                    224 + ((x * 5 + y * 11) % 32) as u8,
+                    224 + ((x * 13 + y * 7) % 32) as u8,
+                ])
+            }),
+            alpha: None,
+            source_format: "png",
+            jpeg_metadata: Default::default(),
+        };
+        let analysis =
+            Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES).unwrap();
+        let hist = Histogram::new(&reference, &analysis);
+        assert!(hist.protects_light_detail());
+        let limits = Strength::default().limits();
+        for count in [2, 4, 16, 32, 64, 256] {
+            let palette = train_from_histogram(&hist, count);
+            let mut mapper = Mapper::with_histogram(&reference, &hist, &palette, true);
+            mapper.set_neighbor_ceiling(limits.pixel * 8.0);
+            let nearest = mapper.map(&reference, &analysis, 0).0;
+            for coherence in [0, 64, 256, 1024, 8192] {
+                let expected = mapper.map(&reference, &analysis, coherence);
+                let score = analysis.score(&expected.1).unwrap();
+                let context = OpaqueContext::new(&analysis, limits).unwrap();
+                for reuse in [None, Some(nearest.as_slice())] {
+                    match mapper
+                        .map_scored_indices(&reference, &analysis, coherence, reuse, &context)
+                    {
+                        Some((indices, actual)) => {
+                            assert!(limits.accepts(&score));
+                            assert_eq!(indices, expected.0, "count={count}, coherence={coherence}");
+                            assert!((actual.loss - score.loss).abs() < 1e-9);
+                        }
+                        None => assert!(!limits.accepts(&score), "unexpected fast rejection"),
+                    };
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_tight_neighbor_ceiling_never_excludes_the_nearest_color() {
+        let reference = faint_lines();
+        let analysis =
+            Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES).unwrap();
+        let hist = Histogram::new(&reference, &analysis);
+        let palette = [[0; 3], [224; 3]];
+        let mut mapper = Mapper::with_histogram(&reference, &hist, &palette, true);
+        mapper.set_neighbor_ceiling(0.0);
+        let (_, mapped) = mapper.map(&reference, &analysis, 1024);
+        assert!(mapped.pixels().all(|p| p.0 == [224; 3]));
+    }
+}
+
+pub(crate) fn encode_fixed_indexed(
+    indices: &[u8],
+    palette: &[[u8; 3]],
+    width: u32,
+    height: u32,
+    filter: &'static str,
+) -> Result<(Vec<u8>, &'static str), Error> {
+    let colors: Vec<u8> = palette.iter().flatten().copied().collect();
+    let layout = PngLayout {
+        width,
+        height,
+        depth: png::BitDepth::Eight,
+        color_type: png::ColorType::Indexed,
+        indexed: Some((&colors, &[])),
+    };
+    let kind = FILTERS
+        .iter()
+        .find(|entry| entry.1 == filter)
+        .ok_or(Error::Argument("unknown preview filter"))?
+        .0;
+    Ok((encode_with_filter(indices, layout, kind, 0)?, filter))
+}
+
+/// Price only a bounded set of rows with the actual large-PNG backend.
+pub(crate) fn final_indexed_preview_price(
+    indices: &[u8],
+    colors: &[[u8; 3]],
+    width: u32,
+    height: u32,
+    budget: u64,
+) -> Result<usize, Error> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || w.checked_mul(h) != Some(indices.len()) {
+        return Err(Error::Argument("invalid indexed preview dimensions"));
+    }
+    const SAMPLE_BYTES: usize = 512 * 1024;
+    if w > SAMPLE_BYTES {
+        return Ok(usize::MAX);
+    }
+    let strips = (SAMPLE_BYTES / w).clamp(1, 8);
+    let rows = (SAMPLE_BYTES / w.saturating_mul(strips).max(1))
+        .clamp(1, 16)
+        .min(h);
+    let mut sample = Vec::with_capacity(w * strips * rows);
+    for strip in 0..strips {
+        let start = strip * (h - rows) / (strips - 1).max(1);
+        sample.extend_from_slice(&indices[start * w..(start + rows) * w]);
+    }
+    let sample_height = strips * rows;
+    let (stored, _) = encode_fixed_indexed(&sample, colors, width, sample_height as u32, "none")?;
+    let Some(packed) = crate::png_deflate::candidate_with_level(&stored, budget, 10)? else {
+        return Ok(usize::MAX);
+    };
+    let overhead = packed.data.len().saturating_sub(packed.zlib_bytes);
+    Ok(packed
+        .zlib_bytes
+        .saturating_mul(h)
+        .div_ceil(sample_height)
+        .saturating_add(overhead))
 }

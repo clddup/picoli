@@ -1,4 +1,16 @@
 export type ToolKind = 'image' | 'word';
+export type ImageFormat = 'JPG' | 'PNG';
+export type OutputPolicy = 'preserve' | 'allow-jpeg';
+
+/** Optional metadata keeps older engine adapters and test doubles compatible. */
+export interface ImageResult {
+  buffer: ArrayBuffer;
+  milliseconds: number;
+  format?: ImageFormat;
+  mime?: 'image/png' | 'image/jpeg';
+  extension?: 'png' | 'jpg';
+  converted?: boolean;
+}
 export type QueueStatus = 'inspecting' | 'ready' | 'running' | 'done' | 'cancelled' | 'error';
 
 export interface DocumentStats {
@@ -7,6 +19,7 @@ export interface DocumentStats {
   compressed: number;
   skipped: number;
   unchanged: number;
+  converted?: number;
 }
 
 export interface DocumentProgress extends DocumentStats {
@@ -21,9 +34,14 @@ export interface QueueItem {
   status: QueueStatus;
   error: string;
   removed?: boolean;
-  format?: 'JPG' | 'PNG';
+  /** Source metadata never changes when an output format is selected. */
+  format?: ImageFormat;
   mime?: string;
   extension?: string;
+  resultFormat?: ImageFormat;
+  resultMime?: string;
+  resultExtension?: string;
+  converted?: boolean;
   dimensions?: { width: number; height: number };
   sourceUrl?: string;
   resultUrl?: string;
@@ -32,6 +50,8 @@ export interface QueueItem {
   phase?: string;
   milliseconds?: number;
   usedStrength?: number;
+  usedOutputPolicy?: OutputPolicy;
+  usedEnhanced?: boolean;
   archive?: object;
   imageCount?: number;
   otherMediaCount?: number;

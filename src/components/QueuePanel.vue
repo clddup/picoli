@@ -1,10 +1,14 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import UploadDrop from './UploadDrop.vue';
 import StrengthControl from './StrengthControl.vue';
+import FormatPolicyControl from './FormatPolicyControl.vue';
 import FileQueue from './FileQueue.vue';
-import type { QueueItem, ToolKind } from '../product-types';
+import type { OutputPolicy, QueueItem, ToolKind } from '../product-types';
 const strength = defineModel<number>('strength', { required: true });
-defineProps<{
+const outputPolicy = defineModel<OutputPolicy>('outputPolicy', { required: true });
+const enhanced = defineModel<boolean>('enhanced', { required: true });
+const props = defineProps<{
   kind: ToolKind;
   items: QueueItem[];
   selectedId: string | null;
@@ -16,6 +20,13 @@ defineProps<{
   hasResults: boolean;
   summary: string;
 }>();
+const formats = computed(() => {
+  // Items are raw records; revision also invalidates in-place inspection updates.
+  void props.revision;
+  return props.items.map((item) => item.format).filter(Boolean);
+});
+const allJpeg = computed(() => formats.value.length > 0 && formats.value.every((f) => f === 'JPG'));
+const mixed = computed(() => formats.value.includes('JPG') && formats.value.includes('PNG'));
 const emit = defineEmits<{
   files: [files: File[]];
   select: [id: string];
@@ -48,6 +59,14 @@ const emit = defineEmits<{
     </div>
     <UploadDrop :kind="kind" @files="emit('files', $event)" />
     <StrengthControl v-model="strength" :disabled="running" :document="kind === 'word'" />
+    <FormatPolicyControl
+      v-if="kind === 'word' || !allJpeg"
+      v-model:output-policy="outputPolicy"
+      v-model:enhanced="enhanced"
+      :kind="kind"
+      :disabled="running"
+      :mixed="mixed"
+    />
     <FileQueue
       :items="items"
       :selected-id="selectedId"

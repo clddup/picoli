@@ -14,10 +14,10 @@ defineProps<{ kind: ToolKind }>();
         }}<span>{{ kind === 'word' ? '图片原位归还。' : '释放空间。' }}</span>
       </h1>
       <p v-if="kind === 'word'" class="intro-copy">
-        取出 Word 里的 JPG / PNG，压缩后放回原位置。<br />不重建文档，不改写正文、样式和图片引用。
+        取出 Word 里的 JPG / PNG，压缩后放回文档。<br />不重建文档，不改写正文和样式，默认保留图片格式。
       </p>
       <p v-else class="intro-copy">
-        让每一张图片，轻装上阵。<br />原格式、原尺寸，直接在你的浏览器中处理。
+        让每一张图片，轻装上阵。<br />默认保持原格式、原尺寸，直接在你的浏览器中处理。
       </p>
       <div class="intro-tags">
         <span>{{ kind === 'word' ? 'DOCX ONLY' : 'RUST CORE' }}</span><span>WEBASSEMBLY</span

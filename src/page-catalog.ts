@@ -14,7 +14,7 @@ export const pageCatalog = [
     path: '/image/',
     view: 'ImagePage',
     title: '图片压缩 · Picoli Web',
-    description: '使用 Picoli WebAssembly 压缩 JPG、PNG，保留格式、尺寸与透明度。',
+    description: '使用 Picoli WebAssembly 压缩 JPG、PNG，默认保留格式，保持尺寸与透明度。',
     label: '图片压缩',
     kind: 'tool',
   },

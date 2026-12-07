@@ -9,6 +9,8 @@ const {
   selectedId,
   selected,
   strength,
+  outputPolicy,
+  enhanced,
   running,
   ingesting,
   packaging,
@@ -34,6 +36,8 @@ const {
   <div class="workspace">
     <QueuePanel
       v-model:strength="strength"
+      v-model:output-policy="outputPolicy"
+      v-model:enhanced="enhanced"
       kind="image"
       :items="items"
       :selected-id="selectedId"

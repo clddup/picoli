@@ -27,7 +27,7 @@ const result = computed(() => {
     return `已缩小 ${value.stats?.compressed ?? 0} 张图片，其他图片原样保留 · 强度 ${value.usedStrength} · ${formatDuration(value.milliseconds ?? 0)}`;
   if (!value.archive) return '';
   const total = value.imageCount ?? 0;
-  return `发现 ${total} 张 JPG / PNG${value.otherMediaCount ? `；另有 ${value.otherMediaCount} 个媒体文件将原样保留` : ''}。${total ? '正文、样式和引用不改写。' : '没有可压缩图片，处理后返回原文件。'}`;
+  return `发现 ${total} 张 JPG / PNG${value.otherMediaCount ? `；另有 ${value.otherMediaCount} 个媒体文件将原样保留` : ''}。${total ? '正文与样式不改写，图片尺寸不变。' : '没有可压缩图片，处理后返回原文件。'}`;
 });
 </script>
 
@@ -91,6 +91,13 @@ const result = computed(() => {
         {{ result }}
       </p>
       <p
+        v-if="item.blob && ((item.stats?.converted ?? 0) > 0 || item.usedEnhanced)"
+        id="document-converted"
+        class="document-result"
+      >
+        格式转换：PNG→JPEG {{ item.stats?.converted ?? 0 }} 张，其余图片保持原格式。
+      </p>
+      <p
         v-if="item.stats?.skipped"
         id="document-warning"
         class="document-warning"
@@ -111,8 +118,9 @@ const result = computed(() => {
     <div class="document-boundaries">
       <h3>保留与边界</h3>
       <p>
-        只替换 word/media/ 内的 JPG、PNG。图片名称、格式和像素尺寸不变；正文、样式、图片引用及其他
-        ZIP 条目原样保留。
+        只压缩 word/media/ 内的
+        JPG、PNG，像素尺寸不变。默认保留图片名称、格式和引用；开启增强压缩后，采用 JPEG
+        的图片会同步更新格式与引用。正文、样式及无关 ZIP 条目原样保留。
       </p>
       <p>压不小或不支持的图片保留原样，最终文档不会比原文件更大。这里不渲染 Word 页面。</p>
       <p>暂不支持旧版 .doc、加密文档、数字签名文档和宏文档。</p>

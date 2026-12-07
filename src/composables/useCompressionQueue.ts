@@ -6,23 +6,22 @@ import {
   documentPhase,
   errorMessage,
   type DocumentProgress,
+  type ImageResult,
+  type OutputPolicy,
   type QueueItem,
   type ToolKind,
 } from '../product-types';
 
-interface ImageResult {
-  buffer: ArrayBuffer;
-  milliseconds: number;
-}
 interface BatchOptions {
   signal: AbortSignal;
+  outputPolicy: OutputPolicy;
   shouldProcess: (item: QueueItem) => boolean;
   onStart: (item: QueueItem) => void;
   onPhase: (item: QueueItem, phase: string) => void;
   onResult: (item: QueueItem, result: ImageResult) => void;
   onError: (item: QueueItem, error: Error) => void;
 }
-// The framework-independent JS APIs intentionally remain unchanged.
+// Keep the framework-independent engine boundary typed without proxying inputs.
 const runImages = compressBatch as unknown as (
   items: QueueItem[],
   strength: number,
@@ -40,6 +39,7 @@ async function runDocument(
   strength: number,
   options: {
     archive: object;
+    enhanced: boolean;
     signal: AbortSignal;
     onProgress: (progress: DocumentProgress) => void;
   },
@@ -50,6 +50,7 @@ async function runDocument(
     strength: number,
     options: {
       archive: object;
+      enhanced: boolean;
       signal: AbortSignal;
       onProgress: (progress: DocumentProgress) => void;
     },
@@ -61,6 +62,8 @@ export function useCompressionQueue(kind: ToolKind) {
   const items = shallowRef<QueueItem[]>([]);
   const selectedId = ref<string | null>(null);
   const strength = ref(50);
+  const outputPolicy = ref<OutputPolicy>('preserve');
+  const enhanced = ref(false);
   const running = ref(false);
   const ingesting = ref(0);
   const packaging = ref(false);
@@ -196,9 +199,18 @@ export function useCompressionQueue(kind: ToolKind) {
       return;
     }
     if (!canStart.value) return;
+    // Snapshot settings once: newly queued files and later edits cannot change a run.
     const usedStrength = strength.value;
+    const usedOutputPolicy = outputPolicy.value;
+    const usedEnhanced = enhanced.value;
     let pending = items.value.filter(
-      (item) => canProcess(item) && (item.status !== 'done' || item.usedStrength !== usedStrength),
+      (item) =>
+        canProcess(item) &&
+        (item.status !== 'done' ||
+          item.usedStrength !== usedStrength ||
+          (kind === 'image'
+            ? (item.usedOutputPolicy ?? 'preserve') !== usedOutputPolicy
+            : (item.usedEnhanced ?? false) !== usedEnhanced)),
     );
     if (!pending.length) pending = items.value.filter(canProcess);
     if (!pending.length) return;
@@ -211,6 +223,12 @@ export function useCompressionQueue(kind: ToolKind) {
       if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
       item.blob = undefined;
       item.resultUrl = undefined;
+      item.resultFormat = undefined;
+      item.resultMime = undefined;
+      item.resultExtension = undefined;
+      item.converted = undefined;
+      item.usedOutputPolicy = undefined;
+      item.usedEnhanced = undefined;
       item.stats = undefined;
       item.progress = undefined;
       item.warnings = [];
@@ -223,6 +241,7 @@ export function useCompressionQueue(kind: ToolKind) {
       if (kind === 'image') {
         await runImages(pending, usedStrength, {
           signal: controller.signal,
+          outputPolicy: usedOutputPolicy,
           shouldProcess: live,
           onStart(item) {
             if (live(item)) {
@@ -239,10 +258,17 @@ export function useCompressionQueue(kind: ToolKind) {
           },
           onResult(item, result) {
             if (!live(item)) return;
-            item.blob = new Blob([result.buffer], { type: item.mime });
+            item.resultFormat = result.format ?? item.format;
+            item.resultMime =
+              result.mime ?? (item.resultFormat === 'JPG' ? 'image/jpeg' : 'image/png');
+            item.resultExtension =
+              result.extension ?? (item.resultFormat === 'JPG' ? 'jpg' : 'png');
+            item.converted = item.resultFormat !== item.format;
+            item.blob = new Blob([result.buffer], { type: item.resultMime });
             item.resultUrl = URL.createObjectURL(item.blob);
             item.milliseconds = result.milliseconds;
             item.usedStrength = usedStrength;
+            item.usedOutputPolicy = usedOutputPolicy;
             item.status = 'done';
             invalidate();
           },
@@ -264,6 +290,7 @@ export function useCompressionQueue(kind: ToolKind) {
           try {
             const result = await runDocument(item.file, usedStrength, {
               archive: item.archive,
+              enhanced: usedEnhanced,
               signal: controller.signal,
               onProgress(progress) {
                 if (live(item)) {
@@ -275,6 +302,7 @@ export function useCompressionQueue(kind: ToolKind) {
             if (!live(item)) continue;
             Object.assign(item, result);
             item.usedStrength = usedStrength;
+            item.usedEnhanced = usedEnhanced;
             item.status = 'done';
           } catch (error) {
             if (!live(item)) continue;
@@ -305,7 +333,10 @@ export function useCompressionQueue(kind: ToolKind) {
     if (item?.blob)
       downloadBlob(
         item.blob,
-        outputName(item.file.name, kind === 'word' ? 'docx' : item.extension),
+        outputName(
+          item.file.name,
+          kind === 'word' ? 'docx' : (item.resultExtension ?? item.extension),
+        ),
       );
   }
   async function downloadAll() {
@@ -313,7 +344,10 @@ export function useCompressionQueue(kind: ToolKind) {
     const entries = items.value
       .filter((item) => item.blob)
       .map((item) => ({
-        name: outputName(item.file.name, kind === 'word' ? 'docx' : item.extension),
+        name: outputName(
+          item.file.name,
+          kind === 'word' ? 'docx' : (item.resultExtension ?? item.extension),
+        ),
         blob: item.blob!,
       }));
     const token = ++packagingToken;
@@ -377,6 +411,8 @@ export function useCompressionQueue(kind: ToolKind) {
     selectedId,
     selected,
     strength,
+    outputPolicy,
+    enhanced,
     running,
     ingesting,
     packaging,

@@ -43,6 +43,8 @@ function statusLabel(item: QueueItem, kind: ToolKind) {
         item.status,
         item.phase,
         item.blob,
+        item.resultFormat,
+        item.converted,
         item.error,
         item.progress,
         item.imageCount,
@@ -75,6 +77,9 @@ function statusLabel(item: QueueItem, kind: ToolKind) {
         <span class="file-subtitle">
           <span>{{ formatBytes(item.file.size) }}</span>
           <template v-if="item.blob">
+            <span v-if="kind === 'image' && item.converted" class="format-tag">{{
+              `${item.format}→${item.resultFormat === 'JPG' ? 'JPEG' : item.resultFormat}`
+            }}</span>
             <span class="arrow">→</span
             ><span class="file-result-size">{{ formatBytes(item.blob.size) }}</span>
             <span

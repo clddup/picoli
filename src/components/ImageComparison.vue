@@ -112,7 +112,11 @@ onBeforeUnmount(() => {
         <span class="panel-number">02</span>
         <h2 id="preview-heading">画质对比</h2>
       </div>
-      <span id="preview-format" class="format-tag">{{ item?.format ?? '预览' }}</span>
+      <span id="preview-format" class="format-tag">{{
+        item?.blob && item.converted
+          ? `${item.format}→${item.resultFormat === 'JPG' ? 'JPEG' : item.resultFormat}`
+          : (item?.format ?? '预览')
+      }}</span>
     </div>
     <div id="preview-empty" class="preview-empty" :hidden="visible">
       <div class="viewfinder" aria-hidden="true">
@@ -266,7 +270,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <div class="preview-footnote">
-      <span aria-hidden="true">⌗</span> 保持原格式、原尺寸；透明 PNG 保留 Alpha。
+      <span aria-hidden="true">⌗</span> 默认保持原格式；尺寸不变，透明 PNG 保留 Alpha。
     </div>
   </aside>
   <dialog

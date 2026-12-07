@@ -9,7 +9,7 @@ import { RouterLink } from 'vue-router';
         <p class="eyebrow"><span></span>RUST IMAGE COMPRESSION</p>
         <h1 id="project-title">Picoli<span>让图片，更轻一点。</span></h1>
         <p class="project-lead">
-          基于 Rust 的 JPG / PNG 图片压缩工具与核心。<br />以质量约束寻找更小的结果，保留图片格式、尺寸与透明度。
+          基于 Rust 的 JPG / PNG 图片压缩工具与核心。<br />以质量约束寻找更小的结果，默认保留图片格式，保持尺寸与透明度。
         </p>
         <div class="project-actions">
           <a class="button button-primary" href="#use"
@@ -58,8 +58,11 @@ import { RouterLink } from 'vue-router';
         </article>
         <article>
           <span class="capability-symbol">⌗</span>
-          <h3>格式和尺寸，不变</h3>
-          <p>JPG 仍是 JPG，PNG 仍是 PNG。不默认缩小图片，不用格式转换换取更小的文件。</p>
+          <h3>默认保留格式与尺寸</h3>
+          <p>
+            默认 JPG 仍是 JPG，PNG 仍是 PNG。网页工具可主动允许不透明 PNG 尝试
+            JPEG，不缩小图片尺寸。
+          </p>
         </article>
         <article>
           <span class="capability-symbol">◈</span>

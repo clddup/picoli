@@ -10,6 +10,16 @@ use serde::Serialize;
 
 pub const DEFAULT_STRENGTH: u8 = 50;
 
+/// Explicit format permission. Ordinary compression never changes format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OutputPolicy {
+    #[default]
+    Preserve,
+    /// Also evaluate JPEG for opaque PNGs, retaining the smaller admitted result.
+    AllowJpeg,
+}
+
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Strength(u8);
 
@@ -796,10 +806,82 @@ pub fn compress(source: &[u8], strength: Strength) -> Result<Candidate, Error> {
     compress_with_budget(source, strength, crate::resources::DEFAULT_MEMORY_BYTES)
 }
 
+fn generate_jpeg_candidates(
+    reference: &Reference,
+    analysis: &Analysis,
+    candidates: &mut Vec<Candidate>,
+    strength: Strength,
+) -> Result<(), Error> {
+    let limits = strength.limits();
+    // Probe 420 first: when 420 passes with comfortable quantization headroom
+    // (scale >= 25), wider chroma samplings are much larger and skipped.
+    // If 420 passes only at tiny scale (chroma-sensitive edges), skip 422 and
+    // also check 444 so quality-constrained photos keep optimal compression.
+    let mut skip_422 = false;
+    for sampling in [420u16, 422, 444] {
+        if sampling == 422 && skip_422 {
+            continue;
+        }
+        let mut prepared = jpeg::PreparedSampling::new(reference, sampling)?;
+        let mut max_scale = 0u16;
+        let mut sampling_accepted = false;
+        for shape in [
+            crate::optimize::Shape::Detail,
+            crate::optimize::Shape::Spectrum,
+            crate::optimize::Shape::Standard,
+        ] {
+            if let Some(c) = crate::jpeg_search::run_prepared(
+                &mut prepared,
+                strength,
+                |p, scale| jpeg::score_prepared(p, reference, analysis, shape, scale, limits),
+                |p, scale, score| {
+                    jpeg::encode_prepared(p, reference, analysis, shape, scale, score)
+                },
+            )? {
+                sampling_accepted = true;
+                if let Parameters::Jpeg {
+                    quantization_scale, ..
+                } = c.parameters
+                {
+                    max_scale = max_scale.max(quantization_scale);
+                }
+                candidates.push(c);
+            }
+        }
+        if sampling == 420 && sampling_accepted {
+            if max_scale >= 25 {
+                break;
+            }
+            skip_422 = true;
+        } else if sampling == 422 && sampling_accepted && max_scale >= 25 {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
 pub fn compress_with_budget(
     source: &[u8],
     strength: Strength,
     memory_budget_bytes: u64,
+) -> Result<Candidate, Error> {
+    compress_with_policy(
+        source,
+        strength,
+        memory_budget_bytes,
+        OutputPolicy::Preserve,
+    )
+}
+
+/// Compress with an explicit output-format permission. JPEG inputs and the
+/// preserve policy retain their original behavior; opaque PNG alternatives share
+/// the original decode/analysis and never use already-quantized PNG pixels.
+pub fn compress_with_policy(
+    source: &[u8],
+    strength: Strength,
+    memory_budget_bytes: u64,
+    policy: OutputPolicy,
 ) -> Result<Candidate, Error> {
     let reference = crate::decode_with_budget(source, memory_budget_bytes)?;
     let analysis = Analysis::for_reference(&reference, memory_budget_bytes)?;
@@ -807,51 +889,7 @@ pub fn compress_with_budget(
     let mut candidates = vec![original(&reference, &analysis, source)?];
     let mut pending_palette_refit: Option<crate::palette_refit::Prepared> = None;
     if reference.source_format == "jpeg" {
-        let limits = strength.limits();
-        // Probe 420 first: when 420 passes with comfortable quantization headroom
-        // (scale >= 25), wider chroma samplings are much larger and skipped.
-        // If 420 passes only at tiny scale (chroma-sensitive edges), skip 422 and
-        // also check 444 so quality-constrained photos keep optimal compression.
-        let mut skip_422 = false;
-        for sampling in [420u16, 422, 444] {
-            if sampling == 422 && skip_422 {
-                continue;
-            }
-            let mut prepared = jpeg::PreparedSampling::new(&reference, sampling)?;
-            let mut max_scale = 0u16;
-            let mut sampling_accepted = false;
-            for shape in [
-                crate::optimize::Shape::Detail,
-                crate::optimize::Shape::Spectrum,
-                crate::optimize::Shape::Standard,
-            ] {
-                if let Some(c) = crate::jpeg_search::run_prepared(
-                    &mut prepared,
-                    strength,
-                    |p, scale| jpeg::score_prepared(p, &reference, &analysis, shape, scale, limits),
-                    |p, scale, score| {
-                        jpeg::encode_prepared(p, &reference, &analysis, shape, scale, score)
-                    },
-                )? {
-                    sampling_accepted = true;
-                    if let Parameters::Jpeg {
-                        quantization_scale, ..
-                    } = c.parameters
-                    {
-                        max_scale = max_scale.max(quantization_scale);
-                    }
-                    candidates.push(c);
-                }
-            }
-            if sampling == 420 && sampling_accepted {
-                if max_scale >= 25 {
-                    break;
-                }
-                skip_422 = true;
-            } else if sampling == 422 && sampling_accepted && max_scale >= 25 {
-                break;
-            }
-        }
+        generate_jpeg_candidates(&reference, &analysis, &mut candidates, strength)?;
     } else {
         let limits = strength.limits();
         let hist = palette::Histogram::new(&reference, &analysis);
@@ -980,6 +1018,49 @@ pub fn compress_with_budget(
     let mut selected = candidates.swap_remove(index);
     if let Some(refit) = pending_palette_refit {
         refit.apply(&mut selected)?;
+    }
+    // Release rejected PNG candidates before preparing the additional JPEG path.
+    drop(candidates);
+    if policy == OutputPolicy::AllowJpeg
+        && reference.source_format == "png"
+        && reference.alpha.is_none()
+        && reference.pixels.width() <= u32::from(u16::MAX)
+        && reference.pixels.height() <= u32::from(u16::MAX)
+        // Invalid optional metadata keeps the working PNG result intact.
+        && let Ok(Some(metadata)) = crate::png_jpeg_metadata::prepare(source)
+    {
+        let mut alternatives = Vec::new();
+        if generate_jpeg_candidates(&reference, &analysis, &mut alternatives, strength).is_ok()
+            && refine_jpeg_scan_huffman_candidates(
+                &reference,
+                &analysis,
+                &mut alternatives,
+                strength,
+            )
+            .is_ok()
+        {
+            alternatives.sort_by_key(|candidate| candidate.bytes);
+            for mut candidate in alternatives {
+                if candidate.bytes >= selected.bytes {
+                    continue;
+                }
+                if metadata.apply(&mut candidate).is_err() || candidate.bytes >= selected.bytes {
+                    continue;
+                }
+                // Verify actual encoded pixels against the original, not only
+                // the prepared transform model. A failed optional candidate
+                // leaves the complete normal PNG compression intact.
+                if let Ok(decoded) = crate::decode_with_budget(&candidate.data, memory_budget_bytes)
+                    && decoded.pixels.dimensions() == reference.pixels.dimensions()
+                    && decoded.alpha.is_none()
+                    && let Some(score) =
+                        analysis.score_with_limits(&decoded.pixels, strength.limits())?
+                {
+                    candidate.score = score;
+                    selected = candidate;
+                }
+            }
+        }
     }
     verify_transparency(&reference, &selected.data, memory_budget_bytes)?;
     Ok(selected)

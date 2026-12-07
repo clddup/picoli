@@ -19,9 +19,12 @@ pub use jpeg_metadata::JpegMetadata;
 #[cfg(test)]
 mod jpeg_integrity_tests;
 pub mod optimize;
+#[cfg(test)]
+mod output_policy_tests;
 mod palette;
 mod palette_refit;
 mod png_deflate;
+mod png_jpeg_metadata;
 mod png_rate;
 mod predictive;
 pub mod quality;

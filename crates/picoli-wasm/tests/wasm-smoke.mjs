@@ -7,7 +7,7 @@ import { crc32, deflateSync } from 'node:zlib';
 import { decodeLosslessPng } from '../../../scripts/wasm-bench-fixtures.mjs';
 
 const packageDir = resolve(process.env.WASM_PACKAGE_DIR || fileURLToPath(new URL('../../../target/wasm-pkg', import.meta.url)));
-const { initSync, compress_experimental, compression_memory_plan, baseline_capabilities } = await import(pathToFileURL(resolve(packageDir, 'picoli_wasm.js')).href);
+const { initSync, compress_experimental, compress_with_policy, compression_memory_plan, baseline_capabilities } = await import(pathToFileURL(resolve(packageDir, 'picoli_wasm.js')).href);
 
 function chunk(type, data) {
   const name = Buffer.from(type);
@@ -67,4 +67,30 @@ assert.deepEqual(result.subarray(0, 8), input.subarray(0, 8));
 assert.equal(result.readUInt32BE(16), 64); assert.equal(result.readUInt32BE(20), 64);
 assert.equal(JSON.parse(baseline_capabilities()).default_strength_percent, 50);
 assert.throws(() => compress_experimental(new Uint8Array([0, 1, 2])));
-console.log(`Core WASM smoke passed: ${input.length} -> ${result.length} B; zero-strength ${zero.length} B with transparency protection; defaults unchanged.`);
+assert.deepEqual(Buffer.from(compress_with_policy(input, 50, undefined, 'preserve')), result);
+assert.deepEqual(Buffer.from(compress_with_policy(input, 50, undefined, 'allow-jpeg')), result, 'real transparency must keep the PNG path');
+assert.throws(() => compress_with_policy(input, 50, undefined, 'automatic'), /output policy/);
+const opaqueHeader = Buffer.alloc(13);
+opaqueHeader.writeUInt32BE(192); opaqueHeader.writeUInt32BE(160, 4); opaqueHeader[8] = 8; opaqueHeader[9] = 6;
+const opaqueRows = [];
+for (let y = 0; y < 160; y++) {
+  const row = Buffer.alloc(1 + 192 * 4);
+  for (let x = 0; x < 192; x++) {
+    const h = Math.imul(Math.imul(x, 0x9e37) ^ Math.imul(y, 0x85eb), 0xc2b2) >>> 0;
+    const noise = ((h >>> 12) & 255) % 9, p = 1 + x * 4;
+    row[p] = Math.floor(x * 230 / 192) + noise;
+    row[p + 1] = Math.floor(y * 230 / 160) + noise;
+    row[p + 2] = Math.floor((x + y) * 230 / 352) + noise;
+    row[p + 3] = 255;
+  }
+  opaqueRows.push(row);
+}
+const opaque = Buffer.concat([input.subarray(0, 8), chunk('IHDR', opaqueHeader), chunk('IDAT', deflateSync(Buffer.concat(opaqueRows), { level: 0 })), chunk('IEND', Buffer.alloc(0))]);
+const normalPng = Buffer.from(compress_experimental(opaque, 50));
+const bestFormat = Buffer.from(compress_with_policy(opaque, 50, undefined, 'allow-jpeg'));
+assert.deepEqual(bestFormat.subarray(0, 3), Buffer.from([255, 216, 255]));
+assert.ok(bestFormat.length < normalPng.length, 'JPEG must beat the complete normal PNG result');
+const jpegPlan = JSON.parse(compression_memory_plan(bestFormat));
+assert.equal(jpegPlan.width, 192); assert.equal(jpegPlan.height, 160);
+assert.deepEqual(Buffer.from(compress_with_policy(bestFormat, 50, undefined, 'allow-jpeg')), Buffer.from(compress_experimental(bestFormat, 50)), 'JPEG input keeps existing behavior');
+console.log(`Core WASM smoke passed: ${input.length} -> ${result.length} B; zero-strength ${zero.length} B; optional format ${normalPng.length} PNG -> ${bestFormat.length} JPEG B; defaults/transparency unchanged.`);

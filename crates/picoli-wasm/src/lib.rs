@@ -32,6 +32,41 @@ pub fn compress_experimental(
     strength_percent: Option<u32>,
     memory_mib: Option<u32>,
 ) -> Result<Vec<u8>, JsValue> {
+    compress_impl(
+        input,
+        strength_percent,
+        memory_mib,
+        picoli_core::quality::OutputPolicy::Preserve,
+    )
+}
+
+/// Explicitly permit an additional JPEG candidate for fully opaque PNGs.
+/// Returns actual encoded bytes; callers must use the resulting format, not the input suffix.
+#[wasm_bindgen]
+pub fn compress_with_policy(
+    input: &[u8],
+    strength_percent: Option<u32>,
+    memory_mib: Option<u32>,
+    output_policy: &str,
+) -> Result<Vec<u8>, JsValue> {
+    let policy = match output_policy {
+        "preserve" => picoli_core::quality::OutputPolicy::Preserve,
+        "allow-jpeg" => picoli_core::quality::OutputPolicy::AllowJpeg,
+        _ => {
+            return Err(JsValue::from_str(
+                "output policy must be preserve or allow-jpeg",
+            ));
+        }
+    };
+    compress_impl(input, strength_percent, memory_mib, policy)
+}
+
+fn compress_impl(
+    input: &[u8],
+    strength_percent: Option<u32>,
+    memory_mib: Option<u32>,
+    policy: picoli_core::quality::OutputPolicy,
+) -> Result<Vec<u8>, JsValue> {
     let percent = strength_percent.unwrap_or(u32::from(picoli_core::quality::DEFAULT_STRENGTH));
     if percent > 100 {
         return Err(JsValue::from_str("strength must be 0..=100 percent"));
@@ -54,7 +89,7 @@ pub fn compress_experimental(
                 .ok_or_else(|| JsValue::from_str("WASM memory budget overflow"))?
         }
     };
-    let candidate = picoli_core::quality::compress_with_budget(input, strength, budget)
+    let candidate = picoli_core::quality::compress_with_policy(input, strength, budget, policy)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
     Ok(candidate.data)
 }

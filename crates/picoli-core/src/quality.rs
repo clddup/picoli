@@ -150,6 +150,7 @@ struct FastTrial {
     exact: bool,
     indices: Vec<u8>,
     ordered_palette: Option<Vec<[u8; 3]>>,
+    refit_tiles: Vec<(u64, u64)>,
     order: &'static str,
     sample_filter: &'static str,
     reconstructed: Option<image::RgbImage>,
@@ -184,6 +185,7 @@ fn run_png_palette_job(
     let palette = palette::train_from_histogram(hist, colors);
     let opaque = if reference.alpha.is_none() {
         crate::analysis::opaque::OpaqueContext::new(analysis, limits)
+            .map(|context| context.with_tiles(defer_encoding && palette.len() >= 17))
     } else {
         None
     };
@@ -228,6 +230,7 @@ fn run_png_palette_job(
             } else {
                 (None, "as_generated", "auto")
             };
+            let refit_tiles = mapper.take_refit_tiles();
             let encoding_palette = ordered_palette.as_deref().unwrap_or(&palette);
             let fast_bytes = if hist.protects_light_detail() {
                 0
@@ -260,6 +263,7 @@ fn run_png_palette_job(
                 exact,
                 indices,
                 ordered_palette,
+                refit_tiles,
                 order,
                 sample_filter,
                 reconstructed,
@@ -801,6 +805,7 @@ pub fn compress_with_budget(
     let analysis = Analysis::for_reference(&reference, memory_budget_bytes)?;
     let pixels = u64::from(reference.pixels.width()) * u64::from(reference.pixels.height());
     let mut candidates = vec![original(&reference, &analysis, source)?];
+    let mut pending_palette_refit: Option<crate::palette_refit::Prepared> = None;
     if reference.source_format == "jpeg" {
         let limits = strength.limits();
         // Probe 420 first: when 420 passes with comfortable quantization headroom
@@ -899,8 +904,34 @@ pub fn compress_with_budget(
             }
         }
         if let Some(plan) = prepared_best {
-            let PreparedPalette { trial, palette, .. } = *plan;
+            let PreparedPalette {
+                mut trial, palette, ..
+            } = *plan;
+            let mut refit = if !trial.refit_tiles.is_empty() {
+                let mut stats = crate::palette_refit::Statistics::new(
+                    trial.ordered_palette.as_deref().unwrap_or(&palette).len(),
+                );
+                stats.set_tiles(std::mem::take(&mut trial.refit_tiles));
+                for (i, &label) in trial.indices.iter().enumerate() {
+                    stats.record(label, i, &reference, &analysis);
+                }
+
+                crate::palette_refit::prepare(
+                    stats,
+                    &trial.indices,
+                    trial.ordered_palette.as_deref().unwrap_or(&palette),
+                    &analysis,
+                    limits,
+                    &trial.score,
+                )
+            } else {
+                None
+            };
             let mut c = encode_png_palette_trial(&reference, &analysis, trial, &palette)?;
+            if let Some(prepared) = &mut refit {
+                prepared.baseline_id = c.id.clone();
+            }
+            pending_palette_refit = refit;
             preserve_png_density(source, &mut c)?;
             best_png_bytes = Some(best_png_bytes.map_or(c.bytes, |b| b.min(c.bytes)));
             candidates.push(c);
@@ -946,7 +977,10 @@ pub fn compress_with_budget(
         .iter()
         .position(|c| std::ptr::eq(c, winner))
         .ok_or(Error::Encoding("missing selected candidate".into()))?;
-    let selected = candidates.swap_remove(index);
+    let mut selected = candidates.swap_remove(index);
+    if let Some(refit) = pending_palette_refit {
+        refit.apply(&mut selected)?;
+    }
     verify_transparency(&reference, &selected.data, memory_budget_bytes)?;
     Ok(selected)
 }

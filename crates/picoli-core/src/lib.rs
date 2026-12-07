@@ -20,6 +20,7 @@ pub use jpeg_metadata::JpegMetadata;
 mod jpeg_integrity_tests;
 pub mod optimize;
 mod palette;
+mod palette_refit;
 mod png_deflate;
 mod png_rate;
 mod predictive;

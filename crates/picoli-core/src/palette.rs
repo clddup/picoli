@@ -260,6 +260,7 @@ pub(crate) struct Mapper<'a> {
     // inputs keep the original all-candidate path to preserve alpha-rounding ties.
     nearest_cache: Vec<(u32, u8)>,
     bounded_neighbors: bool,
+    captured_tiles: Vec<(u64, u64)>,
     neighbor_ceiling: [u64; 9],
 }
 
@@ -279,6 +280,9 @@ fn cache_has_reuse(reference: &Reference) -> bool {
 }
 
 impl<'a> Mapper<'a> {
+    pub(crate) fn take_refit_tiles(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.captured_tiles)
+    }
     // Bound only optional neighbor substitutions, never exclude the nearest
     // color. Existing global and tile scoring remains authoritative.
     pub(crate) fn set_neighbor_ceiling(&mut self, local_limit: f64) {
@@ -401,6 +405,7 @@ impl<'a> Mapper<'a> {
                 Vec::new()
             },
             bounded_neighbors: false,
+            captured_tiles: Vec::new(),
             neighbor_ceiling: std::array::from_fn(|i| 256 / i.max(1) as u64),
         }
     }
@@ -451,6 +456,7 @@ impl<'a> Mapper<'a> {
         context: &crate::analysis::opaque::OpaqueContext<'_>,
     ) -> Option<(Vec<u8>, RgbImage, crate::analysis::Score)> {
         debug_assert!(reference.alpha.is_none());
+        self.captured_tiles.clear();
         let mut scorer = context.start();
         let (indices, rgb) =
             self.map_impl(reference, analysis, coherence, None, true, |i, value| {
@@ -468,6 +474,7 @@ impl<'a> Mapper<'a> {
         context: &crate::analysis::opaque::OpaqueContext<'_>,
     ) -> Option<(Vec<u8>, crate::analysis::Score)> {
         debug_assert!(reference.alpha.is_none());
+        self.captured_tiles.clear();
         let mut scorer = context.start();
         if nearest_indices.is_some() || self.two_nearest.is_empty() {
             // The exact opaque winner among (mask_i U {left, up}) can only be
@@ -542,7 +549,9 @@ impl<'a> Mapper<'a> {
                     i += 1;
                 }
             }
-            return Some((indices, scorer.finish()));
+            let (score, tiles) = scorer.finish_with_tiles();
+            self.captured_tiles = tiles;
+            return Some((indices, score));
         }
         if !self.two_nearest.is_empty() {
             // Fast 4-candidate path for opaque non-exact mode (`cell_two_nearest`):
@@ -593,13 +602,17 @@ impl<'a> Mapper<'a> {
                     i += 1;
                 }
             }
-            return Some((indices, scorer.finish()));
+            let (score, tiles) = scorer.finish_with_tiles();
+            self.captured_tiles = tiles;
+            return Some((indices, score));
         }
         let (indices, _) =
             self.map_impl(reference, analysis, coherence, None, false, |i, value| {
                 scorer.push(i, value)
             })?;
-        Some((indices, scorer.finish()))
+        let (score, tiles) = scorer.finish_with_tiles();
+        self.captured_tiles = tiles;
+        Some((indices, score))
     }
 
     fn map_impl(

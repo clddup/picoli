@@ -8,6 +8,7 @@ pub(crate) struct OpaqueContext<'a> {
     analysis: &'a Analysis,
     limits: Limits,
     final_weight: u64,
+    capture_tiles: bool,
 }
 
 impl<'a> OpaqueContext<'a> {
@@ -18,6 +19,7 @@ impl<'a> OpaqueContext<'a> {
         Some(Self {
             analysis,
             limits,
+            capture_tiles: false,
             final_weight: analysis
                 .weights
                 .iter()
@@ -25,6 +27,11 @@ impl<'a> OpaqueContext<'a> {
                 .sum::<u64>()
                 .max(1),
         })
+    }
+
+    pub(crate) fn with_tiles(mut self, enabled: bool) -> Self {
+        self.capture_tiles = enabled;
+        self
     }
 
     pub(crate) fn start(&self) -> OpaqueScorer<'a> {
@@ -42,6 +49,14 @@ impl<'a> OpaqueContext<'a> {
             edge_error: 0,
             total_weight: 0,
             worst_tile_error: 0.0,
+            completed_tiles: if self.capture_tiles {
+                vec![
+                    (0, 0);
+                    width.div_ceil(16) * (self.analysis.dimensions.1 as usize).div_ceil(16)
+                ]
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -59,6 +74,7 @@ pub(crate) struct OpaqueScorer<'a> {
     edge_error: u64,
     total_weight: u64,
     worst_tile_error: f64,
+    completed_tiles: Vec<(u64, u64)>,
 }
 
 impl OpaqueScorer<'_> {
@@ -106,6 +122,9 @@ impl OpaqueScorer<'_> {
                         return false;
                     }
                     self.worst_tile_error = self.worst_tile_error.max(tile_err);
+                    if !self.completed_tiles.is_empty() {
+                        self.completed_tiles[(y >> 4) * width.div_ceil(16) + (x >> 4)] = *tile;
+                    }
                     *tile = (0, 0);
                 }
                 index += 1;
@@ -156,6 +175,9 @@ impl OpaqueScorer<'_> {
                 return false;
             }
             self.worst_tile_error = self.worst_tile_error.max(error);
+            if !self.completed_tiles.is_empty() {
+                self.completed_tiles[(y >> 4) * width.div_ceil(16) + (x >> 4)] = *tile;
+            }
             *tile = (0, 0);
         }
         if x + 1 == width {
@@ -173,14 +195,21 @@ impl OpaqueScorer<'_> {
     }
 
     pub(crate) fn finish(self) -> Score {
+        self.finish_with_tiles().0
+    }
+
+    pub(crate) fn finish_with_tiles(self) -> (Score, Vec<(u64, u64)>) {
         let weighted_pixel_error = self.pixel_error as f64 / self.total_weight.max(1) as f64;
         let weighted_edge_error = self.edge_error as f64 / self.total_weight.max(1) as f64;
         let worst_tile_error = self.worst_tile_error;
-        Score {
-            weighted_pixel_error,
-            weighted_edge_error,
-            worst_tile_error,
-            loss: weighted_pixel_error + 2.0 * weighted_edge_error + 0.1 * worst_tile_error,
-        }
+        (
+            Score {
+                weighted_pixel_error,
+                weighted_edge_error,
+                worst_tile_error,
+                loss: weighted_pixel_error + 2.0 * weighted_edge_error + 0.1 * worst_tile_error,
+            },
+            self.completed_tiles,
+        )
     }
 }

@@ -519,6 +519,59 @@ pub(crate) fn search(
 mod tests {
     use super::*;
     #[test]
+    fn finest_tables_and_actual_admission_are_shape_independent() {
+        let reference = Reference {
+            pixels: image::RgbImage::from_fn(35, 19, |x, y| {
+                image::Rgb([
+                    (x * 37 + y * 19) as u8,
+                    (x * 13 + y * 53) as u8,
+                    (x * 71 + y * 7) as u8,
+                ])
+            }),
+            alpha: None,
+            source_format: "test",
+            jpeg_metadata: Default::default(),
+        };
+        let mut analysis = Analysis::new(&reference.pixels).unwrap();
+        for energy in [
+            [0; 64],
+            [1; 64],
+            [1_000_000; 64],
+            std::array::from_fn(|i| (i * i * 1000) as u64),
+        ] {
+            analysis.frequency_energy = energy;
+            for shape in [Shape::Detail, Shape::Spectrum, Shape::Standard] {
+                assert_eq!(tables(&analysis, shape, 1), ([1; 64], [1; 64]));
+            }
+        }
+        for sampling in [420, 422, 444] {
+            for strength in [0, 50, 95] {
+                let limits = crate::quality::Strength::new(strength).unwrap().limits();
+                let mut expected = None;
+                for shape in [Shape::Detail, Shape::Spectrum, Shape::Standard] {
+                    let mut prepared = PreparedSampling::new(&reference, sampling).unwrap();
+                    let actual =
+                        score_prepared(&mut prepared, &reference, &analysis, shape, 1, limits)
+                            .unwrap()
+                            .map(|s| {
+                                [
+                                    s.weighted_pixel_error.to_bits(),
+                                    s.weighted_edge_error.to_bits(),
+                                    s.worst_tile_error.to_bits(),
+                                    s.loss.to_bits(),
+                                ]
+                            });
+                    if let Some(expected) = &expected {
+                        assert_eq!(&actual, expected);
+                    } else {
+                        expected = Some(actual);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn table_search_changes_actual_dqt_and_preserves_dimensions() {
         let reference = Reference {
             pixels: image::RgbImage::from_fn(33, 17, |x, y| {

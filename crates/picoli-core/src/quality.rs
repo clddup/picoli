@@ -825,6 +825,9 @@ fn generate_jpeg_candidates(
         let mut prepared = jpeg::PreparedSampling::new(reference, sampling)?;
         let mut max_scale = 0u16;
         let mut sampling_accepted = false;
+        // At scale 1, all three shapes quantize with identical all-one tables.
+        // Reuse the exact admission result within this sampling/reference/limits.
+        let mut finest_score: Option<Option<crate::analysis::Score>> = None;
         for shape in [
             crate::optimize::Shape::Detail,
             crate::optimize::Shape::Spectrum,
@@ -833,7 +836,18 @@ fn generate_jpeg_candidates(
             if let Some(c) = crate::jpeg_search::run_prepared(
                 &mut prepared,
                 strength,
-                |p, scale| jpeg::score_prepared(p, reference, analysis, shape, scale, limits),
+                |p, scale| {
+                    if scale == 1
+                        && let Some(score) = &finest_score
+                    {
+                        return Ok(score.clone());
+                    }
+                    let score = jpeg::score_prepared(p, reference, analysis, shape, scale, limits)?;
+                    if scale == 1 {
+                        finest_score = Some(score.clone());
+                    }
+                    Ok(score)
+                },
                 |p, scale, score| {
                     jpeg::encode_prepared(p, reference, analysis, shape, scale, score)
                 },

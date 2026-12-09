@@ -43,6 +43,8 @@ use std::io::Cursor;
 use thiserror::Error;
 
 pub const MAX_INPUT_BYTES: usize = 256 * 1024 * 1024;
+// Redundant PNG gamma permitted only alongside a valid explicit sRGB declaration.
+const SRGB_GAMMA: [u8; 4] = 45_455u32.to_be_bytes();
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -262,6 +264,7 @@ pub fn decode_with_budget(bytes: &[u8], memory_budget_bytes: u64) -> Result<Refe
 // the decoder's job; this pass rejects unsupported semantics, including APNG.
 fn inspect_png_chunks(bytes: &[u8]) -> Result<(), Error> {
     let mut offset = 8usize;
+    let (mut gamma, mut srgb, mut valid_srgb, mut pixels) = (false, false, true, false);
     while offset.checked_add(12).is_some_and(|end| end <= bytes.len()) {
         let len = u32::from_be_bytes(
             bytes[offset..offset + 4]
@@ -278,7 +281,28 @@ fn inspect_png_chunks(bytes: &[u8]) -> Result<(), Error> {
         match &bytes[offset + 4..offset + 8] {
             b"acTL" => return Err(Error::Unsupported("APNG is not supported")),
             b"eXIf" => return Err(Error::Unsupported("PNG EXIF needs orientation handling")),
-            b"gAMA" | b"cHRM" | b"iCCP" | b"cICP" | b"mDCV" | b"cLLI" => {
+            b"sRGB" => {
+                valid_srgb &= !srgb
+                    && !pixels
+                    && len == 1
+                    && bytes[offset + 8] <= 3
+                    && crc32fast::hash(&bytes[offset + 4..end - 4])
+                        == u32::from_be_bytes(bytes[end - 4..end].try_into().unwrap());
+                srgb = true;
+            }
+            b"gAMA" => {
+                if gamma
+                    || pixels
+                    || bytes[offset + 8..end - 4] != SRGB_GAMMA
+                    || crc32fast::hash(&bytes[offset + 4..end - 4])
+                        != u32::from_be_bytes(bytes[end - 4..end].try_into().unwrap())
+                {
+                    return Err(Error::Unsupported("unsupported or invalid PNG gamma"));
+                }
+                gamma = true;
+            }
+            b"PLTE" | b"IDAT" => pixels = true,
+            b"cHRM" | b"iCCP" | b"cICP" | b"mDCV" | b"cLLI" => {
                 return Err(Error::Unsupported(
                     "PNG color metadata needs production color management",
                 ));
@@ -287,6 +311,11 @@ fn inspect_png_chunks(bytes: &[u8]) -> Result<(), Error> {
             _ => {}
         }
         offset = end;
+    }
+    if gamma && (!srgb || !valid_srgb) {
+        return Err(Error::Unsupported(
+            "PNG gamma requires a valid explicit sRGB declaration",
+        ));
     }
     Ok(())
 }

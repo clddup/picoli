@@ -394,6 +394,153 @@ fn misplaced_source_srgb_is_not_copied_and_truncated_candidate_is_not_mutated() 
 }
 
 #[test]
+fn standard_gamma_with_explicit_srgb_preserves_samples_metadata_and_quality() {
+    for intent in 0..=3 {
+        for color in [2, 3, 6] {
+            for before_srgb in [false, true] {
+                let plain = fixture(color, Some(intent), Some(DENSITY));
+                let mut source = plain.clone();
+                let pos = if before_srgb { 33 } else { 46 };
+                source.splice(pos..pos, chunk(b"gAMA", &crate::SRGB_GAMMA));
+                let reference = crate::decode_baseline(&source).unwrap();
+                assert_eq!(
+                    reference.rgba().unwrap(),
+                    crate::decode_baseline(&plain).unwrap().rgba().unwrap()
+                );
+                let analysis =
+                    Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES)
+                        .unwrap();
+                for percent in [0, 50, 100] {
+                    let strength = Strength::new(percent).unwrap();
+                    let selected = compress(&source, strength).unwrap();
+                    assert!(selected.bytes <= source.len());
+                    assert_metadata(&source, &selected.data);
+                    assert_eq!(of_kind(&selected.data, b"gAMA"), of_kind(&source, b"gAMA"));
+                    let decoded = crate::decode_baseline(&selected.data).unwrap();
+                    assert!(
+                        strength
+                            .limits()
+                            .accepts(&analysis.score(&decoded.pixels).unwrap())
+                    );
+                    verify_transparency(
+                        &reference,
+                        &selected.data,
+                        crate::resources::DEFAULT_MEMORY_BYTES,
+                    )
+                    .unwrap();
+                    if percent == 0 {
+                        assert_eq!(decoded.rgba().unwrap(), reference.rgba().unwrap());
+                    }
+                    let before = selected.data.clone();
+                    let mut copied = selected;
+                    preserve_png_density(&source, &mut copied).unwrap();
+                    assert_eq!(copied.data, before);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gamma_alone_nonstandard_duplicate_corrupt_and_late_declarations_stay_rejected() {
+    let gamma = chunk(b"gAMA", &crate::SRGB_GAMMA);
+    let mut cases = Vec::new();
+    let mut alone = fixture(2, None, None);
+    alone.splice(33..33, gamma.clone());
+    cases.push(alone);
+    for payload in [
+        vec![],
+        vec![0; 3],
+        vec![0; 8],
+        0u32.to_be_bytes().to_vec(),
+        45_454u32.to_be_bytes().to_vec(),
+        100_000u32.to_be_bytes().to_vec(),
+    ] {
+        let mut source = fixture(2, Some(0), None);
+        source.splice(33..33, chunk(b"gAMA", &payload));
+        cases.push(source);
+    }
+    let mut duplicate = fixture(2, Some(0), None);
+    duplicate.splice(33..33, [gamma.clone(), gamma.clone()].concat());
+    cases.push(duplicate);
+    let mut corrupt = fixture(2, Some(0), None);
+    let mut bad = gamma.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    corrupt.splice(33..33, bad);
+    cases.push(corrupt);
+    let mut late = fixture(2, Some(0), None);
+    let end = late.len() - 12;
+    late.splice(end..end, gamma.clone());
+    cases.push(late);
+    let mut after_palette = fixture(3, Some(0), None);
+    let plte = chunks(&after_palette)
+        .into_iter()
+        .position(|(kind, _)| kind == *b"PLTE")
+        .unwrap();
+    let pos = 8 + chunks(&after_palette)[..=plte]
+        .iter()
+        .map(|(_, bytes)| bytes.len())
+        .sum::<usize>();
+    after_palette.splice(pos..pos, gamma.clone());
+    cases.push(after_palette);
+    for extra_srgb in [chunk(b"sRGB", &[0]), chunk(b"sRGB", &[4])] {
+        let mut source = fixture(2, Some(0), None);
+        source.splice(33..33, [gamma.clone(), extra_srgb].concat());
+        cases.push(source);
+    }
+    for source in cases {
+        assert!(crate::compression_memory_plan(&source).is_err());
+        assert!(crate::decode_baseline(&source).is_err());
+        let mut candidate = generated(fixture(2, None, None));
+        preserve_png_density(&source, &mut candidate).unwrap();
+        assert!(of_kind(&candidate.data, b"gAMA").is_empty());
+        assert!(
+            crate::png_jpeg_metadata::prepare(&source)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn gamma_survives_actual_deflate_packing_without_changing_any_samples() {
+    for color in [2, 3, 6] {
+        let mut source = fixture(color, Some(0), Some(DENSITY));
+        source.splice(33..33, chunk(b"gAMA", &crate::SRGB_GAMMA));
+        let reference = crate::decode_baseline(&source).unwrap();
+        let analysis =
+            Analysis::for_reference(&reference, crate::resources::DEFAULT_MEMORY_BYTES).unwrap();
+        let mut candidates = vec![generated(source.clone())];
+        refine_png_deflate_fast(
+            &source,
+            &reference,
+            &analysis,
+            &mut candidates,
+            Strength::default(),
+        )
+        .unwrap();
+        assert_eq!(candidates.len(), 2);
+        let packed = best(candidates.iter(), Strength::default()).unwrap();
+        assert!(packed.bytes < source.len());
+        let non_idat = |data: &[u8]| {
+            chunks(data)
+                .into_iter()
+                .filter(|(kind, _)| kind != b"IDAT")
+                .map(|(kind, bytes)| (kind, bytes.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(non_idat(&packed.data), non_idat(&source));
+        assert_eq!(
+            crate::decode_baseline(&packed.data)
+                .unwrap()
+                .rgba()
+                .unwrap(),
+            reference.rgba().unwrap()
+        );
+    }
+}
+
+#[test]
 fn unsupported_color_and_orientation_metadata_stay_rejected() {
     for kind in [
         b"iCCP", b"gAMA", b"cHRM", b"cICP", b"mDCV", b"cLLI", b"eXIf",

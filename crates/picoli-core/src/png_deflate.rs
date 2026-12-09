@@ -45,7 +45,7 @@ fn parse(input: &[u8]) -> Result<Option<Png>, Error> {
         }
         supported &= matches!(
             &kind,
-            b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND" | b"pHYs" | b"sRGB"
+            b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND" | b"pHYs" | b"sRGB" | b"gAMA"
         );
         if &kind == b"IDAT" {
             idat.extend_from_slice(&input[pos + 8..end - 4]);
@@ -66,7 +66,12 @@ fn parse(input: &[u8]) -> Result<Option<Png>, Error> {
     }
     // No unsupported input becomes a new global processing error: this is an
     // optional <=8-bit, noninterlaced pass, not a general standalone PNG reader.
-    if !supported || input[28] != 0 || !matches!(input[24], 1 | 2 | 4 | 8) {
+    if !supported
+        || input[28] != 0
+        || !matches!(input[24], 1 | 2 | 4 | 8)
+        || (chunks.iter().any(|(kind, _)| kind == b"gAMA")
+            && crate::inspect_png_chunks(input).is_err())
+    {
         return Ok(None);
     }
     let width = u32::from_be_bytes(input[16..20].try_into().unwrap()) as usize;

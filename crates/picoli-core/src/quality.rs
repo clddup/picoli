@@ -1110,15 +1110,15 @@ pub fn verify_transparency(
     Ok(())
 }
 
-/// Keep validated PNG sRGB intent and physical pixel density without re-encoding.
+/// Keep validated PNG sRGB intent, its optional standard gamma and pixel density.
 /// The historical name is retained for native/WASM callers. Other color metadata
 /// still requires color management and is rejected by the input inspector.
 pub fn preserve_png_density(source: &[u8], candidate: &mut Candidate) -> Result<(), Error> {
     if candidate.format() != "png" || matches!(&candidate.parameters, Parameters::Original { .. }) {
         return Ok(());
     }
-    fn metadata(bytes: &[u8]) -> [Option<&[u8]>; 2] {
-        let mut found = [None, None];
+    fn metadata(bytes: &[u8]) -> [Option<&[u8]>; 3] {
+        let mut found = [None, None, None];
         if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             return found;
         }
@@ -1135,6 +1135,7 @@ pub fn preserve_png_density(source: &[u8], candidate: &mut Candidate) -> Result<
             let slot = match &bytes[pos + 4..pos + 8] {
                 b"sRGB" if !seen_palette && len == 1 && bytes[pos + 8] <= 3 => Some(0),
                 b"pHYs" if len == 9 && bytes[pos + 16] <= 1 => Some(1),
+                b"gAMA" if !seen_palette && bytes[pos + 8..end - 4] == crate::SRGB_GAMMA => Some(2),
                 b"PLTE" => {
                     seen_palette = true;
                     None
@@ -1150,8 +1151,11 @@ pub fn preserve_png_density(source: &[u8], candidate: &mut Candidate) -> Result<
             }
             pos = end;
         }
-        // This is not a second input validator. The decoder may ignore malformed
-        // ancillary metadata; never turn it into a valid-looking copied chunk.
+        // Gamma is meaningful here only with a valid, unambiguous sRGB source.
+        // Keep invalid/duplicate/late ancillary data from becoming valid on copy.
+        if found[2].is_some() && (found[0].is_none() || crate::inspect_png_chunks(bytes).is_err()) {
+            found[2] = None;
+        }
         found
     }
     let source_metadata = metadata(source);
@@ -1179,13 +1183,14 @@ pub fn preserve_png_density(source: &[u8], candidate: &mut Candidate) -> Result<
         let kind = &candidate.data[pos + 4..pos + 8];
         if (source_metadata[0].is_some() && kind == b"sRGB")
             || (source_metadata[1].is_some() && kind == b"pHYs")
+            || (source_metadata[2].is_some() && kind == b"gAMA")
         {
             replacements.push(pos..end);
         }
         pos = end;
     }
     // Remove every candidate copy of each source-provided field, then insert
-    // after IHDR: sRGB must precede PLTE and both fields must precede IDAT.
+    // after IHDR: sRGB/gAMA precede PLTE and every display field precedes IDAT.
     // Fields absent from the source retain the historical no-op behavior.
     for range in replacements.into_iter().rev() {
         candidate.data.drain(range);

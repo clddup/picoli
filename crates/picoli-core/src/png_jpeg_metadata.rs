@@ -78,6 +78,7 @@ fn inspect(source: &[u8]) -> Option<Display> {
         return None;
     }
     let mut display = Display::default();
+    let mut gamma = false;
     let mut pos = 8usize;
     let (mut ihdr, mut palette, mut transparency, mut idat, mut ended_idat) =
         (false, false, false, false, false);
@@ -107,6 +108,9 @@ fn inspect(source: &[u8]) -> Option<Display> {
                 }
                 display.intent = Some(payload[0]);
             }
+            b"gAMA" if !gamma && !palette && !idat && payload == crate::SRGB_GAMMA => {
+                gamma = true;
+            }
             b"pHYs" if display.density.is_none() && !idat && len == 9 => {
                 let x = u32::from_be_bytes(payload[..4].try_into().ok()?);
                 let y = u32::from_be_bytes(payload[4..8].try_into().ok()?);
@@ -116,7 +120,13 @@ fn inspect(source: &[u8]) -> Option<Display> {
                 display.density = Some((x, y, payload[8]));
             }
             b"IDAT" if !ended_idat => idat = true,
-            b"IEND" if idat && len == 0 && end == source.len() => return Some(display),
+            b"IEND" if idat && len == 0 && end == source.len() => {
+                return if gamma && display.intent.is_none() {
+                    None
+                } else {
+                    Some(display)
+                };
+            }
             b"tEXt" | b"zTXt" | b"iTXt" | b"tIME" => {}
             _ => return None,
         }
@@ -550,6 +560,28 @@ mod tests {
                 .any(|(m, p)| *m == 0xe1 && p.starts_with(b"Exif\0\0"))
         );
         crate::decode_baseline(&output.data).unwrap();
+    }
+
+    #[test]
+    fn standard_gamma_and_srgb_translate_to_the_same_jpeg_display_metadata() {
+        for intent in 0..=3 {
+            let plain = fixture(Some(intent), Some((3780, 7560, 1)));
+            let expected = prepare(&plain).unwrap().unwrap();
+            for pos in [33, 46] {
+                let mut source = plain.clone();
+                source.splice(pos..pos, chunk(b"gAMA", &crate::SRGB_GAMMA));
+                let metadata = prepare(&source).unwrap().unwrap();
+                assert_eq!(metadata.segments, expected.segments);
+                let mut output = candidate(&source);
+                metadata.apply(&mut output).unwrap();
+                let decoded = crate::decode_baseline(&output.data).unwrap();
+                assert!(decoded.jpeg_metadata.has_icc);
+                assert_eq!(
+                    decoded.pixels.dimensions(),
+                    crate::decode_baseline(&plain).unwrap().pixels.dimensions()
+                );
+            }
+        }
     }
 
     #[test]

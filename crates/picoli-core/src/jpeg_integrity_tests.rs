@@ -90,6 +90,84 @@ fn valid_small_jpegs_with_sampling_and_restarts_still_decode() {
     assert_eq!(pixels.dimensions(), (3, 3));
 }
 
+const APPLICATION_TRAILER: &[u8] = b"opaque application data\0\x12\x34\xff\xd8\xff\xd9";
+
+#[test]
+fn valid_trailers_preserve_pixels_across_sampling_scans_restarts_and_grayscale() {
+    let trailers: [&[u8]; 4] = [&[0; 24], b"\r\n", APPLICATION_TRAILER, &[0xff]];
+    for (width, height) in [(1, 1), (17, 13)] {
+        for progressive in [false, true] {
+            for sampling in [444, 422, 420] {
+                for restart in [0, 3] {
+                    let source = fixture(width, height, progressive, sampling, restart);
+                    let expected = decode_baseline(&source).unwrap();
+                    for trailer in trailers {
+                        let input = [&source[..], trailer].concat();
+                        let decoded = decode_baseline(&input).unwrap();
+                        assert_eq!(decoded.pixels, expected.pixels);
+                        assert_eq!(decoded.alpha, expected.alpha);
+                    }
+                }
+            }
+        }
+    }
+    let mut gray = Vec::new();
+    Encoder::new(&mut gray, 80)
+        .encode(&[128; 9], 3, 3, ColorType::Luma)
+        .unwrap();
+    let expected = decode_baseline(&gray).unwrap();
+    for trailer in trailers {
+        assert_eq!(
+            decode_baseline(&[&gray[..], trailer].concat())
+                .unwrap()
+                .pixels,
+            expected.pixels
+        );
+    }
+}
+
+#[test]
+fn structural_eoi_not_marker_like_payload_or_trailer_bounds_the_decoder() {
+    let source = fixture(17, 13, true, 420, 0);
+    let payload = b"APP payload contains \xff\xd9 and \xff\xd8";
+    let length = u16::try_from(payload.len() + 2).unwrap().to_be_bytes();
+    let image = [&source[..2], &[0xff, 0xed], &length, payload, &source[2..]].concat();
+    let input = [&image[..], APPLICATION_TRAILER].concat();
+    let (_, image_end) = crate::JpegMetadata::extract(&input, u64::MAX).unwrap();
+    assert_eq!(image_end, image.len());
+    assert_eq!(
+        decode_baseline(&input).unwrap().pixels,
+        decode_baseline(&source).unwrap().pixels
+    );
+}
+
+#[test]
+fn missing_eoi_and_malformed_headers_are_not_repaired_by_application_data() {
+    let source = fixture(17, 13, false, 444, 0);
+    let missing_eoi = [&source[..source.len() - 2], b"application footer"].concat();
+    assert!(decode_baseline(&missing_eoi).is_err());
+    let mut malformed = source;
+    // Make the first segment claim more bytes than the entire input contains.
+    malformed[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
+    malformed.extend_from_slice(APPLICATION_TRAILER);
+    assert!(decode_baseline(&malformed).is_err());
+}
+
+#[test]
+fn opaque_trailer_bytes_still_count_toward_input_memory_admission() {
+    let source = fixture(17, 13, false, 444, 0);
+    let before = crate::compression_memory_plan(&source).unwrap();
+    let trailer = [0; 4096];
+    let input = [&source[..], &trailer].concat();
+    let after = crate::compression_memory_plan(&input).unwrap();
+    assert_eq!(after.width, before.width);
+    assert_eq!(after.height, before.height);
+    assert_eq!(
+        after.required_memory_bytes,
+        before.required_memory_bytes + 2 * trailer.len() as u64
+    );
+}
+
 #[test]
 fn truncation_inside_every_scan_is_rejected_in_both_jpeg_modes() {
     for progressive in [false, true] {
@@ -113,10 +191,14 @@ fn truncation_inside_every_scan_is_rejected_in_both_jpeg_modes() {
                         }
                         let mut damaged = bytes[..cut].to_vec();
                         damaged.extend_from_slice(&[0xff, 0xd9]);
-                        assert!(
-                            matches!(decode_baseline(&damaged), Err(Error::InvalidJpeg(_))),
-                            "accepted truncated progressive={progressive} sampling={sampling} restart={restart} scan={scan} quarter={fraction}"
-                        );
+                        for trailer in [&[][..], APPLICATION_TRAILER] {
+                            let input = [&damaged[..], trailer].concat();
+                            assert!(
+                                matches!(decode_baseline(&input), Err(Error::InvalidJpeg(_))),
+                                "accepted truncated progressive={progressive} sampling={sampling} restart={restart} scan={scan} quarter={fraction} trailer={}",
+                                trailer.len()
+                            );
+                        }
                     }
                 }
             }

@@ -120,7 +120,7 @@ pub fn decode_baseline(bytes: &[u8]) -> Result<Reference, Error> {
 /// Returns an error for unsupported/invalid headers, input over `MAX_INPUT_BYTES`,
 /// or arithmetic overflow in the working-set estimate.
 pub fn compression_memory_plan(bytes: &[u8]) -> Result<resources::CompressionMemoryPlan, Error> {
-    let (decoder, jpeg_metadata, source_format) = baseline_decoder(bytes, u64::MAX)?;
+    let (decoder, jpeg_metadata, source_format, _) = baseline_decoder(bytes, u64::MAX)?;
     let (width, height) = decoder.dimensions();
     resources::CompressionMemoryPlan::with_metadata(
         width,
@@ -135,11 +135,11 @@ pub fn compression_memory_plan(bytes: &[u8]) -> Result<resources::CompressionMem
 fn baseline_decoder(
     bytes: &[u8],
     memory_budget_bytes: u64,
-) -> Result<(impl ImageDecoder + '_, JpegMetadata, &'static str), Error> {
+) -> Result<(impl ImageDecoder + '_, JpegMetadata, &'static str, &[u8]), Error> {
     if bytes.len() > MAX_INPUT_BYTES {
         return Err(Error::Limit("encoded input > 256 MiB"));
     }
-    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let format = reader
         .format()
         .ok_or(Error::Unsupported("unknown image format"))?;
@@ -154,11 +154,13 @@ fn baseline_decoder(
         }
         _ => return Err(Error::Unsupported("only static JPEG/PNG are supported")),
     };
-    let jpeg_metadata = if format == ImageFormat::Jpeg {
+    let (jpeg_metadata, image_end) = if format == ImageFormat::Jpeg {
         JpegMetadata::extract(bytes, memory_budget_bytes)?
     } else {
-        JpegMetadata::default()
+        (JpegMetadata::default(), bytes.len())
     };
+    let image_bytes = &bytes[..image_end];
+    let mut reader = ImageReader::with_format(Cursor::new(image_bytes), format);
     let mut limits = Limits::default();
     let max_side = (memory_budget_bytes / 56).min(u64::from(u32::MAX)) as u32;
     limits.max_image_width = Some(max_side);
@@ -199,11 +201,12 @@ fn baseline_decoder(
             "only 8-bit RGB/grayscale with optional alpha is supported",
         ));
     }
-    Ok((decoder, jpeg_metadata, source_format))
+    Ok((decoder, jpeg_metadata, source_format, image_bytes))
 }
 
 pub fn decode_with_budget(bytes: &[u8], memory_budget_bytes: u64) -> Result<Reference, Error> {
-    let (decoder, jpeg_metadata, source_format) = baseline_decoder(bytes, memory_budget_bytes)?;
+    let (decoder, jpeg_metadata, source_format, image_bytes) =
+        baseline_decoder(bytes, memory_budget_bytes)?;
     let (width, height) = decoder.dimensions();
     let max_side = (memory_budget_bytes / 56).min(u64::from(u32::MAX)) as u32;
     let mut alpha = None;
@@ -212,7 +215,7 @@ pub fn decode_with_budget(bytes: &[u8], memory_budget_bytes: u64) -> Result<Refe
         // Strict mode rejects synthetic zero-fill used as coefficient data;
         // valid lookahead and JPEG end padding remain supported.
         drop(decoder);
-        if !bytes.ends_with(&[0xff, 0xd9]) {
+        if !image_bytes.ends_with(&[0xff, 0xd9]) {
             return Err(Error::Unsupported("JPEG must end with an EOI marker"));
         }
         let options = zune_core::options::DecoderOptions::default()
@@ -221,7 +224,7 @@ pub fn decode_with_budget(bytes: &[u8], memory_budget_bytes: u64) -> Result<Refe
             .set_max_height(max_side as usize)
             .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::RGB);
         let mut strict = zune_jpeg::JpegDecoder::new_with_options(
-            zune_core::bytestream::ZCursor::new(bytes),
+            zune_core::bytestream::ZCursor::new(image_bytes),
             options,
         );
         let raw = strict
@@ -484,8 +487,20 @@ mod tests {
     fn memory_preflight_keeps_header_and_input_restrictions() {
         assert!(compression_memory_plan(b"not an image").is_err());
         assert!(compression_memory_plan(b"GIF89a").is_err());
+        let mut oversized = vec![0; MAX_INPUT_BYTES + 1];
         assert!(matches!(
-            compression_memory_plan(&vec![0; MAX_INPUT_BYTES + 1]),
+            compression_memory_plan(&oversized),
+            Err(Error::Limit(_))
+        ));
+        // A small valid JPEG followed by an oversized trailer must not bypass admission.
+        let jpeg = encode_jpeg_baseline(&reference(), 60).unwrap();
+        oversized[..jpeg.len()].copy_from_slice(&jpeg);
+        assert!(matches!(
+            compression_memory_plan(&oversized),
+            Err(Error::Limit(_))
+        ));
+        assert!(matches!(
+            decode_with_budget(&oversized, u64::MAX),
             Err(Error::Limit(_))
         ));
         for (width, height, depth) in [(0, 1, 8), (1, 0, 8), (u32::MAX, u32::MAX, 8), (1, 1, 16)] {

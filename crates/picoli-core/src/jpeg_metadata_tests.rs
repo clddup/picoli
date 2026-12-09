@@ -203,8 +203,13 @@ fn coefficient_refinement_preserves_display_metadata_and_zero_bypass() {
 #[test]
 fn malformed_rotated_duplicate_late_and_incomplete_metadata_are_rejected() {
     let p = plain();
+    let rejected = |input: &[u8]| {
+        for trailer in [&[][..], &b"application footer\xff\xd8\xff\xd9"[..]] {
+            assert!(decode_baseline(&[input, trailer].concat()).is_err());
+        }
+    };
     for orientation in [0, 2, 3, 4, 5, 6, 7, 8, 9, 256] {
-        assert!(decode_baseline(&insert(&p, &exif(orientation))).is_err());
+        rejected(&insert(&p, &exif(orientation)));
     }
     for data in [
         app(0xe1, b"Exif\0\0bad"),
@@ -216,10 +221,10 @@ fn malformed_rotated_duplicate_late_and_incomplete_metadata_are_rejected() {
         icc(1, 1, b"invalid ICC bytes"),
         app(0xe2, b"MPF\0unsupported gain map"),
     ] {
-        assert!(decode_baseline(&insert(&p, &data)).is_err());
+        rejected(&insert(&p, &data));
     }
     let late = [&p[..p.len() - 2], &exif(1), &p[p.len() - 2..]].concat();
-    assert!(decode_baseline(&late).is_err());
+    rejected(&late);
     let valid = metadata_source();
     for length in 0..valid.len() {
         assert!(
@@ -229,7 +234,49 @@ fn malformed_rotated_duplicate_late_and_incomplete_metadata_are_rejected() {
     }
     let mut cmyk = include_bytes!("../tests/fixtures/srgb.icc").to_vec();
     cmyk[16..20].copy_from_slice(b"CMYK");
-    assert!(decode_baseline(&insert(&p, &icc(1, 1, &cmyk))).is_err());
+    rejected(&insert(&p, &icc(1, 1, &cmyk)));
+}
+
+#[test]
+fn application_trailers_preserve_exif_icc_density_and_compression_guards() {
+    let mut source = metadata_source();
+    let jfif = source.windows(5).position(|w| w == b"JFIF\0").unwrap();
+    source[jfif + 7] = 1;
+    source[jfif + 8..jfif + 10].copy_from_slice(&144u16.to_be_bytes());
+    source[jfif + 10..jfif + 12].copy_from_slice(&72u16.to_be_bytes());
+    let expected = decode_baseline(&source).unwrap();
+    let metadata = expected.jpeg_metadata.attach(plain()).unwrap();
+    // Metadata-shaped bytes after EOI are opaque, not additional display headers.
+    let trailer = [
+        exif(6),
+        icc(1, 2, b"not an image profile"),
+        vec![0xff, 0xd9],
+    ]
+    .concat();
+    let input = [&source[..], &trailer].concat();
+    let reference = decode_baseline(&input).unwrap();
+    assert_eq!(reference.pixels, expected.pixels);
+    assert_eq!(reference.jpeg_metadata.attach(plain()).unwrap(), metadata);
+    let analysis = Analysis::for_reference(&reference, resources::DEFAULT_MEMORY_BYTES).unwrap();
+    assert_eq!(
+        quality::original(&reference, &analysis, &input)
+            .unwrap()
+            .data,
+        input
+    );
+    for percent in [0, 50, 100] {
+        let strength = Strength::new(percent).unwrap();
+        let result = quality::compress(&input, strength).unwrap();
+        assert!(result.bytes <= input.len());
+        let decoded = decode_baseline(&result.data).unwrap();
+        assert_eq!(decoded.pixels.dimensions(), expected.pixels.dimensions());
+        assert_eq!(decoded.jpeg_metadata.attach(plain()).unwrap(), metadata);
+        assert!(
+            strength
+                .limits()
+                .accepts(&analysis.score(&decoded.pixels).unwrap())
+        );
+    }
 }
 
 #[test]

@@ -125,7 +125,10 @@ impl JpegMetadata {
         self.data.is_empty()
     }
 
-    pub(crate) fn extract(bytes: &[u8], memory_budget: u64) -> Result<Self, Error> {
+    /// Return metadata and the first structural EOI's exclusive end. Bytes after
+    /// it are an opaque application trailer, not JPEG pixels or display metadata.
+    /// The bounded image still needs a complete strict entropy decode.
+    pub(crate) fn extract(bytes: &[u8], memory_budget: u64) -> Result<(Self, usize), Error> {
         if !bytes.starts_with(&[0xff, 0xd8]) {
             return Err(Error::Unsupported("JPEG missing SOI"));
         }
@@ -163,13 +166,10 @@ impl JpegMetadata {
             let start = pos;
             let (marker, end, payload) = segment(bytes, start)?;
             if marker == 0xd9 {
-                if end != bytes.len() {
-                    return Err(Error::Unsupported("trailing JPEG data"));
-                }
                 if icc_received != u16::from(icc_count) {
                     return Err(Error::Unsupported("incomplete JPEG ICC chunks"));
                 }
-                return Ok(result);
+                return Ok((result, end));
             }
             if marker == 0xe2 && payload.starts_with(b"MPF\0") {
                 return Err(Error::Unsupported(

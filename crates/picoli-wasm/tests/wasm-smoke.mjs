@@ -7,7 +7,7 @@ import { crc32, deflateSync } from 'node:zlib';
 import { decodeLosslessPng } from '../../../scripts/wasm-bench-fixtures.mjs';
 
 const packageDir = resolve(process.env.WASM_PACKAGE_DIR || fileURLToPath(new URL('../../../target/wasm-pkg', import.meta.url)));
-const { initSync, compress_experimental, compress_with_policy, compression_memory_plan, baseline_capabilities } = await import(pathToFileURL(resolve(packageDir, 'picoli_wasm.js')).href);
+const { initSync, baseline_encode, compress_experimental, compress_with_policy, compression_memory_plan, baseline_capabilities } = await import(pathToFileURL(resolve(packageDir, 'picoli_wasm.js')).href);
 
 function chunk(type, data) {
   const name = Buffer.from(type);
@@ -93,4 +93,17 @@ assert.ok(bestFormat.length < normalPng.length, 'JPEG must beat the complete nor
 const jpegPlan = JSON.parse(compression_memory_plan(bestFormat));
 assert.equal(jpegPlan.width, 192); assert.equal(jpegPlan.height, 160);
 assert.deepEqual(Buffer.from(compress_with_policy(bestFormat, 50, undefined, 'allow-jpeg')), Buffer.from(compress_experimental(bestFormat, 50)), 'JPEG input keeps existing behavior');
-console.log(`Core WASM smoke passed: ${input.length} -> ${result.length} B; zero-strength ${zero.length} B; optional format ${normalPng.length} PNG -> ${bestFormat.length} JPEG B; defaults/transparency unchanged.`);
+const trailer = Buffer.from('opaque application footer\0\xff\xd8\xff\xd9', 'latin1');
+const jpegWithTrailer = Buffer.concat([bestFormat, trailer]);
+const trailerPlan = JSON.parse(compression_memory_plan(jpegWithTrailer));
+assert.equal(trailerPlan.required_memory_bytes, jpegPlan.required_memory_bytes + 2 * trailer.length);
+assert.deepEqual(Buffer.from(baseline_encode(jpegWithTrailer, 'png', 0)), Buffer.from(baseline_encode(bestFormat, 'png', 0)), 'application trailers cannot change decoded pixels');
+for (const strength of [0, 50, 100]) {
+  const output = Buffer.from(compress_experimental(jpegWithTrailer, strength));
+  const outputPlan = JSON.parse(compression_memory_plan(output));
+  assert.equal(outputPlan.width, jpegPlan.width); assert.equal(outputPlan.height, jpegPlan.height);
+  assert.equal(outputPlan.format, 'jpeg');
+  assert.ok(output.length <= jpegWithTrailer.length);
+}
+assert.throws(() => compress_experimental(Buffer.concat([bestFormat.subarray(0, -2), Buffer.from('footer without EOI')])), /JPEG/);
+console.log(`Core WASM smoke passed: ${input.length} -> ${result.length} B; zero-strength ${zero.length} B; optional format ${normalPng.length} PNG -> ${bestFormat.length} JPEG B; application trailers supported; defaults/transparency unchanged.`);

@@ -24,6 +24,7 @@ mod output_policy_tests;
 mod palette;
 mod palette_refit;
 mod png_deflate;
+mod png_encode;
 mod png_jpeg_metadata;
 mod png_rate;
 mod predictive;
@@ -31,13 +32,11 @@ pub mod quality;
 mod reorder;
 pub mod resources;
 use image::{
-    ColorType, DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat,
-    ImageReader, Limits, RgbImage,
-    codecs::{
-        jpeg::JpegEncoder,
-        png::{CompressionType, FilterType, PngEncoder},
-    },
+    ColorType, DynamicImage, ExtendedColorType, ImageDecoder, ImageFormat, ImageReader, Limits,
+    RgbImage, codecs::jpeg::JpegEncoder,
 };
+#[cfg(test)]
+use image::{ImageEncoder, codecs::png::PngEncoder};
 use serde::Serialize;
 use std::io::Cursor;
 use thiserror::Error;
@@ -386,25 +385,34 @@ pub fn encode_png_lossless(reference: &Reference) -> Result<Vec<u8>, Error> {
             "JPEG display metadata cannot be silently discarded during PNG conversion",
         ));
     }
-    let mut encoded = Vec::new();
-    if reference.alpha.is_some() {
+    let mut encoded = if reference.alpha.is_some() {
         let rgba = reference.rgba()?;
-        PngEncoder::new_with_quality(&mut encoded, CompressionType::Best, FilterType::Adaptive)
-            .write_image(
-                rgba.as_raw(),
-                rgba.width(),
-                rgba.height(),
-                ExtendedColorType::Rgba8,
-            )?;
+        png_encode::encode_with_filter(
+            rgba.as_raw(),
+            png_encode::PngLayout {
+                width: rgba.width(),
+                height: rgba.height(),
+                depth: png::BitDepth::Eight,
+                color_type: png::ColorType::Rgba,
+                indexed: None,
+            },
+            png::Filter::Adaptive,
+            9,
+        )?
     } else {
-        PngEncoder::new_with_quality(&mut encoded, CompressionType::Best, FilterType::Adaptive)
-            .write_image(
-                reference.pixels.as_raw(),
-                reference.pixels.width(),
-                reference.pixels.height(),
-                ExtendedColorType::Rgb8,
-            )?;
-    }
+        png_encode::encode_with_filter(
+            reference.pixels.as_raw(),
+            png_encode::PngLayout {
+                width: reference.pixels.width(),
+                height: reference.pixels.height(),
+                depth: png::BitDepth::Eight,
+                color_type: png::ColorType::Rgb,
+                indexed: None,
+            },
+            png::Filter::Adaptive,
+            9,
+        )?
+    };
     if let Some(exact) = palette::encode_exact(reference)?
         && exact.len() < encoded.len()
     {

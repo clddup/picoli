@@ -88,7 +88,10 @@ mod avx2;
 mod neon;
 #[cfg(feature = "portable_simd")]
 mod portable_simd;
+#[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), allow(dead_code))]
 mod scalar;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
 
 // choose the best possible implementation for this platform
 #[allow(unused_variables)]
@@ -111,6 +114,9 @@ pub fn choose_horizontal_samp_function(options: &DecoderOptions) -> UpSampler {
     }
     #[cfg(feature = "portable_simd")]
     return portable_simd::upsample_horizontal_simd;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    return wasm::upsample_horizontal_wasm;
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     return scalar::upsample_horizontal;
 }
 
@@ -134,6 +140,9 @@ pub fn choose_hv_samp_function(options: &DecoderOptions) -> UpSampler {
     }
     #[cfg(feature = "portable_simd")]
     return portable_simd::upsample_hv_simd;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    return wasm::upsample_hv_wasm;
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     return scalar::upsample_hv;
 }
 
@@ -157,6 +166,9 @@ pub fn choose_v_samp_function(options: &DecoderOptions) -> UpSampler {
     }
     #[cfg(feature = "portable_simd")]
     return portable_simd::upsample_vertical_simd;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    return wasm::upsample_vertical_wasm;
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     return scalar::upsample_vertical;
 }
 

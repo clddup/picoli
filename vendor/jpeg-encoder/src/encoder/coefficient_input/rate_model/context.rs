@@ -11,12 +11,12 @@ impl CoefficientRateModel {
         natural: &[i16; 64],
         chroma: bool,
     ) -> Option<[[i32; 11]; 64]> {
-        let mut categories = [0usize; 64];
+        let mut categories = [0u8; 64];
         for position in 1..64 {
             categories[position] = (16
                 - natural[ZIGZAG[position] as usize & 63]
                     .unsigned_abs()
-                    .leading_zeros()) as usize;
+                    .leading_zeros()) as u8;
             if categories[position] > 10 {
                 return None;
             }
@@ -33,14 +33,16 @@ impl CoefficientRateModel {
                     + category as i32,
             )
         };
-        if codes[0] == 0 {
+        let eob_bits = codes[0];
+        if eob_bits == 0 {
             return None;
         }
+        let zrl_bits = codes[240];
         let mut result = [[0; 11]; 64];
         for (start, end) in crate::progressive::ac_ranges(self.scans) {
-            let mut left = [0usize; 64];
-            let mut next = [end; 64];
-            let mut run = 0;
+            let mut left = [0u8; 64];
+            let mut next = [end as u8; 64];
+            let mut run = 0u8;
             for position in start..end {
                 left[position] = run;
                 if categories[position] == 0 {
@@ -49,40 +51,53 @@ impl CoefficientRateModel {
                     run = 0;
                 }
             }
-            let mut after = end;
+            let mut after = end as u8;
             for position in (start..end).rev() {
                 next[position] = after;
                 if categories[position] != 0 {
-                    after = position;
+                    after = position as u8;
                 }
             }
             for position in start..end {
-                let following = next[position];
+                let left_run = usize::from(left[position]);
+                let following = usize::from(next[position]);
                 let right = following - position - 1;
-                let cost = |category: usize| -> Option<i32> {
-                    if category == 0 {
-                        if following < end {
-                            token(left[position] + 1 + right, categories[following])
-                        } else {
-                            Some(i32::from(codes[0]))
-                        }
-                    } else {
-                        let suffix = if following < end {
-                            token(right, categories[following])?
-                        } else if right > 0 {
-                            i32::from(codes[0])
-                        } else {
-                            0
-                        };
-                        token(left[position], category)?.checked_add(suffix)
-                    }
+                let zero_cost = if following < end {
+                    token(left_run + 1 + right, usize::from(categories[following]))
+                } else {
+                    Some(i32::from(eob_bits))
+                }?;
+                let nonzero_suffix = if following < end {
+                    token(right, usize::from(categories[following]))?
+                } else if right > 0 {
+                    i32::from(eob_bits)
+                } else {
+                    0
                 };
-                let baseline = cost(categories[position])?;
-                for (category, delta) in result[ZIGZAG[position] as usize & 63]
-                    .iter_mut()
-                    .enumerate()
-                {
-                    *delta = cost(category)? - baseline;
+                if left_run >= 16 && zrl_bits == 0 {
+                    return None;
+                }
+                let prefix_zrl = (left_run / 16) as i32 * i32::from(zrl_bits);
+                let row = (left_run % 16) * 16;
+                let current_cat = usize::from(categories[position]);
+                let baseline = if current_cat == 0 {
+                    zero_cost
+                } else {
+                    let sym_bits = codes[row + current_cat];
+                    if sym_bits == 0 {
+                        return None;
+                    }
+                    prefix_zrl + i32::from(sym_bits) + current_cat as i32 + nonzero_suffix
+                };
+                let dst = &mut result[ZIGZAG[position] as usize & 63];
+                dst[0] = zero_cost - baseline;
+                let delta_base = prefix_zrl + nonzero_suffix - baseline;
+                for category in 1..11 {
+                    let sym_bits = codes[row + category];
+                    if sym_bits == 0 {
+                        return None;
+                    }
+                    dst[category] = delta_base + i32::from(sym_bits) + category as i32;
                 }
             }
         }

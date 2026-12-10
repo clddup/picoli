@@ -163,3 +163,35 @@ fn dimension_errors_and_opaque_fallback_remain_unchanged() {
         opaque.score_on_background(&source, 0, None).unwrap(),
     );
 }
+
+#[test]
+fn streaming_transparent_scorer_matches_full_pass_bit_for_bit() {
+    let (a, candidate) = analysis(35, 33, 2);
+    let alpha = a.alpha.as_ref().unwrap();
+    for limits in [
+        None,
+        Some(Limits {
+            pixel: 1e6,
+            edge: 1e6,
+            tile: 1e6,
+        }),
+        Some(Limits {
+            pixel: 1.0,
+            edge: 1e6,
+            tile: 1e6,
+        }),
+        Some(Limits {
+            pixel: 1e6,
+            edge: 1e6,
+            tile: 1.0,
+        }),
+    ] {
+        let mut scorer = super::transparent::TransparentScorer::new(&a, alpha, limits);
+        let accepted = candidate.pixels().all(|p| scorer.push_rgb(p.0));
+        let streamed = if accepted { scorer.finish() } else { None };
+        same(
+            streamed,
+            a.score_transparent_fused(&candidate, limits).unwrap(),
+        );
+    }
+}

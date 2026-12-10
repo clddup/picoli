@@ -13,8 +13,8 @@ use zune_jpeg::QuantizedCoefficients;
 const EIGEN: [i128; 8] = [0, 9977, 38390, 80913, 131072, 181231, 223754, 252167];
 #[derive(Default)]
 struct Entry {
-    weight: i128,
-    critical: i128,
+    weight: u64,
+    critical: u64,
     rate: [i64; 11],
 }
 pub struct Model {
@@ -157,18 +157,19 @@ pub fn build_bounded(
         let deltas = rate
             .category_replacement_deltas(&old, false)
             .ok_or(Error::Argument("invalid model AC categories"))?;
-        let mut block_weight = 0i128;
+        let mut block_weight = 0u64;
         for y in by * 8..((by + 1) * 8).min(frame.height) {
             for x in bx * 8..((bx + 1) * 8).min(frame.width) {
-                block_weight += i128::from(analysis.weights[y * frame.width + x]);
+                block_weight += u64::from(analysis.weights[y * frame.width + x]);
             }
         }
         let critical = critical_tile == (bx / 2, by / 2);
         for natural in 1..64 {
-            let original_error = i128::from(source[natural])
-                - 8 * i128::from(frame.components[0].quantization_table[natural])
-                    * i128::from(old[natural]);
-            let weighted = block_weight * original_error * original_error;
+            let original_error = i32::from(source[natural])
+                - 8 * i32::from(frame.components[0].quantization_table[natural])
+                    * i32::from(old[natural]);
+            let err_abs = u64::from(original_error.unsigned_abs());
+            let weighted = i128::from(block_weight * (err_abs * err_abs));
             baseline[natural].0 += weighted;
             if critical {
                 baseline[natural].1 += weighted;
@@ -228,7 +229,7 @@ pub fn build_bounded(
             let fh = &mut hist[natural];
             fh.flat_present.sort_unstable();
             for quantizer in 1..=255u16 {
-                let (mut pixel, mut tile, mut bits) = (0i128, 0i128, 0i64);
+                let (mut pixel, mut tile, mut bits) = (0u64, 0u64, 0i64);
                 let mut valid = true;
                 let step = 8 * i32::from(quantizer);
                 let half_step = step / 2;
@@ -244,9 +245,10 @@ pub fn build_bounded(
                         valid = false;
                         break;
                     }
-                    let error = i128::from(source) - i128::from(step) * i128::from(magnitude);
-                    pixel += entry.weight * error * error;
-                    tile += entry.critical * error * error;
+                    let error = i32::from(source) - step * magnitude;
+                    let err_sq = u64::from((error * error) as u32);
+                    pixel += entry.weight * err_sq;
+                    tile += entry.critical * err_sq;
                     bits += entry.rate[category];
                 }
                 if valid {
@@ -261,20 +263,21 @@ pub fn build_bounded(
                             valid = false;
                             break;
                         }
-                        let error = i128::from(source) - i128::from(step) * i128::from(magnitude);
-                        pixel += entry.weight * error * error;
-                        tile += entry.critical * error * error;
+                        let error = i32::from(source) - step * magnitude;
+                        let err_sq = u64::from((error * error) as u32);
+                        pixel += entry.weight * err_sq;
+                        tile += entry.critical * err_sq;
                         bits += entry.rate[category];
                     }
                 }
                 if valid {
-                    let pixel = pixel - baseline[natural].0;
+                    let pixel = i128::from(pixel) - baseline[natural].0;
                     points.push(Point {
                         quantizer,
                         retain: false,
                         pixel,
                         edge: pixel * eigen,
-                        tile: tile - baseline[natural].1,
+                        tile: i128::from(tile) - baseline[natural].1,
                         rate: bits,
                     });
                 }

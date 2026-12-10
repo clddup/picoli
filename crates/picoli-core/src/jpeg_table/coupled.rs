@@ -10,8 +10,19 @@ use crate::{Error, analysis::Analysis};
 use image::RgbImage;
 use serde::Serialize;
 use zune_jpeg::QuantizedCoefficients;
+#[cfg(test)]
 const Q: i128 = 256 * (1 << 14);
 const SHORTLIST: usize = 8;
+
+#[inline(always)]
+fn mul_i64_i32(x: i64, y: i32) -> i128 {
+    // Exact for every (i64, i32) without 128-bit software multiply (__multi3):
+    // `x == (hi << 32) + lo` with `lo in 0..2^32`, `hi in -2^31..2^31`.
+    let y64 = i64::from(y);
+    let lo = i64::from(x as u32);
+    let hi = x >> 32;
+    (i128::from(hi * y64) << 32) + i128::from(lo * y64)
+}
 #[derive(Default, Serialize)]
 pub struct Info {
     pub trials: usize,
@@ -226,40 +237,76 @@ impl<'a> State<'a> {
     ) -> Result<(), Error> {
         let f = change.first.0;
         let g = change.second.map_or(0, |p| p.0);
-        for index in 0..self.model.raw.len() {
-            let (a, b) = self.step(index, choices, change)?;
-            if a == 0 && b == 0 {
-                continue;
-            }
-            let (bx, by) = (index % self.cols, index / self.cols);
-            let critical = self.model.critical_tile == (bx / 2, by / 2);
-            for (t, (&fb, &gb)) in BASIS[f].iter().zip(&BASIS[g]).enumerate() {
-                let (x, y) = (bx * 8 + t % 8, by * 8 + t / 8);
-                if x >= self.width || y >= self.height {
+        let basis_f = &BASIS[f];
+        if change.second.is_some() {
+            let basis_g = &BASIS[g];
+            for index in 0..self.model.raw.len() {
+                let (a, b) = self.step(index, choices, change)?;
+                if a == 0 && b == 0 {
                     continue;
                 }
-                pixel(
-                    y * self.width + x,
-                    a * i64::from(fb) + b * i64::from(gb),
-                    critical,
-                );
+                let (bx, by) = (index % self.cols, index / self.cols);
+                let critical = self.model.critical_tile == (bx / 2, by / 2);
+                for (t, (&fb, &gb)) in basis_f.iter().zip(basis_g).enumerate() {
+                    let (x, y) = (bx * 8 + t % 8, by * 8 + t / 8);
+                    if x >= self.width || y >= self.height {
+                        continue;
+                    }
+                    pixel(
+                        y * self.width + x,
+                        a * i64::from(fb) + b * i64::from(gb),
+                        critical,
+                    );
+                }
+            }
+        } else {
+            let (f_idx, f_choice) = change.first;
+            for index in 0..self.model.raw.len() {
+                let a = self.delta(index, f_idx, f_choice)?
+                    - self.delta(index, f_idx, choices[f_idx])?;
+                if a == 0 {
+                    continue;
+                }
+                let (bx, by) = (index % self.cols, index / self.cols);
+                let critical = self.model.critical_tile == (bx / 2, by / 2);
+                for (t, &fb) in basis_f.iter().enumerate() {
+                    let (x, y) = (bx * 8 + t % 8, by * 8 + t / 8);
+                    if x >= self.width || y >= self.height {
+                        continue;
+                    }
+                    pixel(y * self.width + x, a * i64::from(fb), critical);
+                }
             }
         }
         Ok(())
     }
     fn preview(&self, choices: &[usize], change: Change) -> Result<(i128, i128), Error> {
-        let (mut pixel, mut tile) = (0, 0);
+        let (mut pixel_a, mut pixel_b, mut tile_a, mut tile_b) = (0i128, 0i128, 0i128, 0i128);
         self.visit(choices, change, |i, step, critical| {
-            let d = i128::from(step);
-            let old = i128::from(self.field[i]);
+            let old = self.field[i];
             let [a, b] = self.factors[i];
-            let delta = i128::from(a) * (2 * old * d + d * d) - 2 * Q * i128::from(b) * d;
-            pixel += delta;
+            let quad_term = match 2i64
+                .checked_mul(old)
+                .and_then(|v| v.checked_add(step))
+                .and_then(|v| v.checked_mul(step))
+            {
+                Some(q) => mul_i64_i32(q, a),
+                None => {
+                    let d = i128::from(step);
+                    let old_w = i128::from(old);
+                    i128::from(a) * ((2 * old_w + d) * d)
+                }
+            };
+            let lin_term = mul_i64_i32(step, b);
+            pixel_a += quad_term;
+            pixel_b += lin_term;
             if critical {
-                tile += delta;
+                tile_a += quad_term;
+                tile_b += lin_term;
             }
         })?;
-        Ok((pixel, tile))
+        // 2 * Q == 2 * 256 * (1 << 14) == (1 << 23).
+        Ok((pixel_a - (pixel_b << 23), tile_a - (tile_b << 23)))
     }
     fn try_move(&mut self, choices: &[usize], change: Change) -> Result<bool, Error> {
         let (pixel, tile) = self.preview(choices, change)?;

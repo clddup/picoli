@@ -24,6 +24,11 @@ impl ColorBuffer {
         self.values[index].map(i32::from)
     }
 
+    #[inline]
+    pub(crate) fn slice(&self) -> &[[i16; 3]] {
+        &self.values
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.values.len()
     }

@@ -223,8 +223,9 @@ fn run_png_palette_job(
                 }
                 (indices, None, score)
             } else {
-                let (indices, reconstructed) = mapper.map(reference, analysis, coherence);
-                let Some(score) = analysis.score_with_limits(&reconstructed, limits)? else {
+                let Some((indices, reconstructed, score)) =
+                    mapper.map_transparent_scored(reference, analysis, coherence, limits)
+                else {
                     return Ok(None);
                 };
                 (indices, Some(reconstructed), score)
@@ -627,12 +628,13 @@ pub fn refine_jpeg_scan_huffman_candidates(
     let mut refined = None;
     #[cfg(debug_assertions)]
     let mut before = None;
+    let mut prepared = crate::jpeg::PreparedSampling::new(reference, sampling)?;
     for scans in [2, 4] {
-        let data = crate::jpeg::encode_entropy(
+        let data = crate::jpeg::encode_entropy_prepared(
+            &mut prepared,
             reference,
             analysis,
             shape,
-            sampling,
             quantization_scale,
             scans,
             crate::jpeg::Entropy::ScanHuffman,

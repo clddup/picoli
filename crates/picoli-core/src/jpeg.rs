@@ -415,6 +415,76 @@ pub(crate) fn encode_prepared(
     })
 }
 
+pub(crate) fn encode_entropy_prepared(
+    prepared: &mut PreparedSampling,
+    reference: &Reference,
+    analysis: &Analysis,
+    shape: Shape,
+    scale: u16,
+    scans: u8,
+    entropy: Entropy,
+) -> Result<Vec<u8>, Error> {
+    if reference.alpha.is_some() {
+        return Err(Error::Unsupported(
+            "JPEG cannot preserve transparency without an explicit matte",
+        ));
+    }
+    if !matches!(scans, 2 | 4) {
+        return Err(Error::Argument("JPEG finishing scans must be 2/4"));
+    }
+    let (luma, chroma) = prepared.ensure_quantized(analysis, shape, scale);
+    let components = [
+        jpeg_encoder::QuantizedComponent {
+            horizontal_sampling_factor: prepared.fdct.components[0].h_sample,
+            vertical_sampling_factor: prepared.fdct.components[0].v_sample,
+            quantization_table: &luma,
+            block_width: prepared.fdct.components[0].block_width,
+            block_height: prepared.fdct.components[0].block_height,
+            coefficients: &prepared.coeffs[0],
+        },
+        jpeg_encoder::QuantizedComponent {
+            horizontal_sampling_factor: prepared.fdct.components[1].h_sample,
+            vertical_sampling_factor: prepared.fdct.components[1].v_sample,
+            quantization_table: &chroma,
+            block_width: prepared.fdct.components[1].block_width,
+            block_height: prepared.fdct.components[1].block_height,
+            coefficients: &prepared.coeffs[1],
+        },
+        jpeg_encoder::QuantizedComponent {
+            horizontal_sampling_factor: prepared.fdct.components[2].h_sample,
+            vertical_sampling_factor: prepared.fdct.components[2].v_sample,
+            quantization_table: &chroma,
+            block_width: prepared.fdct.components[2].block_width,
+            block_height: prepared.fdct.components[2].block_height,
+            coefficients: &prepared.coeffs[2],
+        },
+    ];
+    let mut bytes = Vec::new();
+    let mut encoder = Encoder::new(&mut bytes, 100);
+    encoder.set_progressive_scans(scans);
+    encoder.set_optimized_huffman_tables(true);
+    encoder.set_progressive_eob_runs(!matches!(entropy, Entropy::IndependentBlocks));
+    encoder.set_progressive_scan_huffman(matches!(entropy, Entropy::ScanHuffman));
+    match encoder.encode_quantized(jpeg_encoder::QuantizedImage {
+        width: prepared.fdct.width,
+        height: prepared.fdct.height,
+        color_type: jpeg_encoder::JpegColorType::Ycbcr,
+        components: &components,
+    }) {
+        Ok(()) => reference.jpeg_metadata.attach(bytes),
+        // Rare 8-bit DQT/category overflows fall back to the full encoder path.
+        Err(_) => encode_entropy(
+            reference,
+            analysis,
+            shape,
+            prepared.sampling,
+            scale,
+            scans,
+            entropy,
+        ),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn candidate_prepared(
     prepared: &mut PreparedSampling,

@@ -58,7 +58,10 @@ use crate::decoder::ColorConvert16Ptr;
 
 mod avx;
 mod neon64;
+#[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), allow(dead_code))]
 mod scalar;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
 
 #[allow(unused_variables)]
 pub fn choose_ycbcr_to_rgb_convert_func(
@@ -92,6 +95,17 @@ pub fn choose_ycbcr_to_rgb_convert_func(
             };
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        return match type_need {
+            ColorSpace::RGB => Some(wasm::ycbcr_to_rgb_inner_16_wasm::<false>),
+            ColorSpace::RGBA => Some(wasm::ycbcr_to_rgba_inner_16_wasm::<false>),
+            ColorSpace::BGRA => Some(wasm::ycbcr_to_rgba_inner_16_wasm::<true>),
+            ColorSpace::BGR => Some(wasm::ycbcr_to_rgb_inner_16_wasm::<true>),
+            _ => None,
+        };
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     // when there is no x86 or we haven't returned by here, resort to scalar
     return match type_need {
         ColorSpace::RGB => Some(scalar::ycbcr_to_rgb_inner_16_scalar::<false>),

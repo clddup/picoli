@@ -37,12 +37,17 @@ use zune_core::log::debug;
 use zune_core::options::DecoderOptions;
 
 use crate::decoder::IDCTPtr;
-use crate::idct::scalar::{idct_int, idct_int_1x1};
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+use crate::idct::scalar::idct_int;
+#[allow(unused_imports)]
+use crate::idct::scalar::idct_int_1x1;
 
 #[cfg(feature = "x86")]
 pub mod avx2;
 #[cfg(feature = "neon")]
 pub mod neon;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub mod wasm;
 
 pub mod scalar;
 
@@ -71,9 +76,20 @@ pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
             };
         }
     }
-    debug!("Using scalar integer IDCT");
-    // use generic one
-    return idct_int;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        debug!("Using WASM SIMD128 integer IDCT");
+        return |a: &mut [i32; 64], b: &mut [i16], c: usize| {
+            // SAFETY: compiled with wasm32 simd128 target_feature.
+            unsafe { wasm::idct_wasm(a, b, c) }
+        };
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        debug!("Using scalar integer IDCT");
+        // use generic one
+        return idct_int;
+    }
 }
 
 /// Choose a function to implement 4x4 IDCT.

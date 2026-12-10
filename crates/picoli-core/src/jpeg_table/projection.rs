@@ -19,7 +19,7 @@ const Q: i128 = 256 * (1 << 14);
 const EIGEN: [i128; 8] = [0, 9977, 38390, 80913, 131072, 181231, 223754, 252167];
 #[derive(Default)]
 struct Entry {
-    weight: i128,
+    weight: u64,
     pixel_a: i128,
     pixel_b: i128,
     tile_a: i128,
@@ -95,7 +95,7 @@ pub fn build_bounded(
         let critical = critical_tile == (bx / 2, by / 2);
         let mut a = [0i64; 64];
         let mut b = [0i64; 64];
-        let mut block_weight = 0i128;
+        let mut block_weight = 0u64;
         for t in 0..64 {
             let (x, y) = (bx * 8 + t % 8, by * 8 + t / 8);
             if x >= frame.width || y >= frame.height {
@@ -106,18 +106,19 @@ pub fn build_bounded(
             let p = current.get_pixel(x as u32, y as u32).0;
             (a[t], b[t]) = factors(analysis.colors.at(i), p, w);
             let error =
-                i128::from(w) * i128::from(distance(analysis.colors.at(i), color(p))) * Q * Q;
+                i128::from(u64::from(w) * distance(analysis.colors.at(i), color(p))) * Q * Q;
             base_pixel += error;
             if critical {
                 base_tile += error;
             }
-            block_weight += i128::from(w);
+            block_weight += u64::from(w);
         }
         for natural in 1..64 {
             let old_dequant = i32::from(frame.components[0].quantization_table[natural])
                 * i32::from(old[natural]);
-            let source_error = i128::from(source[natural]) - 8 * i128::from(old_dequant);
-            baseline_edge[natural] += block_weight * source_error * source_error;
+            let source_error = i32::from(source[natural]) - 8 * old_dequant;
+            let err_abs = u64::from(source_error.unsigned_abs());
+            baseline_edge[natural] += i128::from(block_weight * (err_abs * err_abs));
             // The two local dot products fit i64 for 8-bit RGB/weights1..8;
             // scale linear moments only after summing, then use wide curve math.
             let (mut pa, mut pb) = (0i64, 0i64);
@@ -156,7 +157,7 @@ pub fn build_bounded(
             let eigen = EIGEN[natural / 8] + EIGEN[natural % 8];
             base_edge += baseline_edge[natural] * eigen;
             for quantizer in 1..=255u16 {
-                let (mut pixel, mut tile, mut edge, mut bits) = (0i128, 0i128, 0i128, 0i64);
+                let (mut pixel, mut tile, mut edge, mut bits) = (0i128, 0i128, 0u64, 0i64);
                 let mut valid = true;
                 for (&(source, old), entry) in &hist[natural] {
                     let coefficient = model::quantize(source, quantizer)
@@ -170,12 +171,15 @@ pub fn build_bounded(
                         valid = false;
                         break;
                     }
-                    let new = i128::from(quantizer) * i128::from(coefficient);
-                    let delta = new - i128::from(old);
-                    pixel += entry.pixel_a * delta * delta + entry.pixel_b * delta;
-                    tile += entry.tile_a * delta * delta + entry.tile_b * delta;
-                    let error = i128::from(source) - 8 * new;
-                    edge += entry.weight * error * error;
+                    let new = i32::from(quantizer) * i32::from(coefficient);
+                    let delta_i64 = i64::from(new - old);
+                    let delta = i128::from(delta_i64);
+                    let delta_sq = i128::from(delta_i64 * delta_i64);
+                    pixel += entry.pixel_a * delta_sq + entry.pixel_b * delta;
+                    tile += entry.tile_a * delta_sq + entry.tile_b * delta;
+                    let error = i32::from(source) - 8 * new;
+                    let err_sq = u64::from((error * error) as u32);
+                    edge += entry.weight * err_sq;
                     bits += entry.rate[category];
                 }
                 if valid {
@@ -183,7 +187,7 @@ pub fn build_bounded(
                         quantizer,
                         retain: false,
                         pixel,
-                        edge: (edge - baseline_edge[natural]) * eigen,
+                        edge: (i128::from(edge) - baseline_edge[natural]) * eigen,
                         tile,
                         rate: bits,
                     });

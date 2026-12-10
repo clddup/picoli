@@ -67,17 +67,19 @@ pub(super) fn refine(
         sampling,
         admission.coefficients,
     )?;
-    let identity =
-        coefficient_io::serialize_bounded(reference, &frame, coding, admission.output_limit)?
-            .ok_or(Error::Encoding(
+    #[cfg(debug_assertions)]
+    {
+        let identity =
+            coefficient_io::serialize_bounded(reference, &frame, coding, admission.output_limit)?
+                .ok_or(Error::Encoding(
                 "coupled quantizer OFF exceeded current full file".into(),
             ))?;
-    if identity != current.data {
-        return Err(Error::Encoding(
-            "coupled quantizer OFF does not reproduce current full file".into(),
-        ));
+        if identity != current.data {
+            return Err(Error::Encoding(
+                "coupled quantizer OFF does not reproduce current full file".into(),
+            ));
+        }
     }
-    drop(identity);
     let control_score = analysis.score(&pixels)?;
     let Some(model) = projection::build_bounded(
         reference,

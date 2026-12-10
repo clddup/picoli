@@ -7,7 +7,7 @@ use colors::ColorBuffer;
 pub(crate) mod opaque;
 #[cfg(test)]
 mod opaque_tests;
-mod transparent;
+pub(crate) mod transparent;
 #[cfg(test)]
 mod transparent_tests;
 

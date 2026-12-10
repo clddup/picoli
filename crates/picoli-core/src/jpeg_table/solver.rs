@@ -79,6 +79,9 @@ pub fn solve(curves: &[Vec<Point>], paired: bool) -> Solution {
         && p.edge == 0
         && p.tile == 0
         && p.rate == 0)));
+    if let Some(solution) = solve_i64_if_bounded(curves, paired) {
+        return solution;
+    }
     let mut choices = vec![0; curves.len()];
     let mut total = Total::default();
     let mut exchanges = 0;
@@ -147,6 +150,143 @@ pub fn solve(curves: &[Vec<Point>], paired: bool) -> Solution {
         total,
         exchanges,
     }
+}
+
+fn solve_i64_if_bounded(curves: &[Vec<Point>], paired: bool) -> Option<Solution> {
+    #[derive(Clone, Copy, Default)]
+    struct Point64 {
+        pixel: i64,
+        edge: i64,
+        tile: i64,
+        rate: i64,
+    }
+    let max_sum = curves.iter().try_fold(0i128, |sum, curve| {
+        let m = curve
+            .iter()
+            .filter_map(|p| {
+                p.pixel
+                    .checked_abs()?
+                    .max(p.edge.checked_abs()?)
+                    .max(p.tile.checked_abs()?)
+                    .into()
+            })
+            .max()
+            .unwrap_or(0);
+        // Each curve contributes at most one active point; `exchange` computes
+        // `total + new - old` so any intermediate can reach at most `2 * sum`.
+        sum.checked_add(m)
+    })?;
+    if max_sum > i128::from(i64::MAX / 2) {
+        return None;
+    }
+    let curves64: Vec<Vec<Point64>> = curves
+        .iter()
+        .map(|curve| {
+            curve
+                .iter()
+                .map(|p| Point64 {
+                    pixel: p.pixel as i64,
+                    edge: p.edge as i64,
+                    tile: p.tile as i64,
+                    rate: p.rate,
+                })
+                .collect()
+        })
+        .collect();
+    type Key64 = (i64, i64, i64, i64, usize, usize, usize);
+    struct Best64 {
+        key: Key64,
+        a: usize,
+        other: Option<(usize, usize)>,
+        total: Point64,
+    }
+    let mut choices = vec![0; curves64.len()];
+    let mut total = Point64::default();
+    let mut exchanges = 0;
+    for f in 1..curves64.len() {
+        let mut best: Option<Best64> = None;
+        let old_f = curves64[f][choices[f]];
+        for (a, &point) in curves64[f].iter().enumerate() {
+            if a == choices[f] {
+                continue;
+            }
+            let base = Point64 {
+                pixel: total.pixel + point.pixel - old_f.pixel,
+                edge: total.edge + point.edge - old_f.edge,
+                tile: total.tile + point.tile - old_f.tile,
+                rate: total.rate + point.rate - old_f.rate,
+            };
+            if base.pixel <= 0 && base.edge <= 0 && base.tile <= 0 && base.rate < total.rate {
+                let key = (
+                    base.rate,
+                    base.pixel,
+                    base.edge,
+                    base.tile,
+                    usize::MAX,
+                    a,
+                    0,
+                );
+                if best.as_ref().is_none_or(|old| key < old.key) {
+                    best = Some(Best64 {
+                        key,
+                        a,
+                        other: None,
+                        total: base,
+                    });
+                }
+            }
+            if !paired {
+                continue;
+            }
+            for g in 1..curves64.len() {
+                if g == f {
+                    continue;
+                }
+                let old_g = curves64[g][choices[g]];
+                for (b, &other) in curves64[g].iter().enumerate() {
+                    if b == choices[g] {
+                        continue;
+                    }
+                    let cand = Point64 {
+                        pixel: base.pixel + other.pixel - old_g.pixel,
+                        edge: base.edge + other.edge - old_g.edge,
+                        tile: base.tile + other.tile - old_g.tile,
+                        rate: base.rate + other.rate - old_g.rate,
+                    };
+                    if cand.pixel > 0 || cand.edge > 0 || cand.tile > 0 || cand.rate >= total.rate {
+                        continue;
+                    }
+                    let key = (cand.rate, cand.pixel, cand.edge, cand.tile, g, a, b);
+                    if best.as_ref().is_none_or(|old| key < old.key) {
+                        best = Some(Best64 {
+                            key,
+                            a,
+                            other: Some((g, b)),
+                            total: cand,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(chosen) = best {
+            choices[f] = chosen.a;
+            if let Some((g, b)) = chosen.other {
+                choices[g] = b;
+            }
+            total = chosen.total;
+            exchanges += 1;
+        }
+    }
+    Some(Solution {
+        choices,
+        total: Total {
+            pixel: i128::from(total.pixel),
+            edge: i128::from(total.edge),
+            tile: i128::from(total.tile),
+            rate: total.rate,
+        },
+        exchanges,
+    })
 }
 #[cfg(test)]
 mod tests {

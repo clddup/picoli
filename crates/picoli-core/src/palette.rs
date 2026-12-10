@@ -442,9 +442,40 @@ impl<'a> Mapper<'a> {
         coherence: u32,
     ) -> (Vec<u8>, RgbImage) {
         let (indices, rgb) = self
-            .map_impl(reference, analysis, coherence, None, true, |_, _| true)
+            .map_impl(
+                reference,
+                analysis,
+                coherence,
+                None,
+                true,
+                false,
+                |_, _, _| true,
+            )
             .expect("unbounded mapping cannot reject a pixel");
         (indices, rgb.expect("rgb requested"))
+    }
+
+    pub(crate) fn map_transparent_scored(
+        &mut self,
+        reference: &Reference,
+        analysis: &Analysis,
+        coherence: u32,
+        limits: crate::quality::Limits,
+    ) -> Option<(Vec<u8>, RgbImage, crate::analysis::Score)> {
+        let alpha = reference.alpha.as_ref()?;
+        let mut scorer =
+            crate::analysis::transparent::TransparentScorer::new(analysis, alpha, Some(limits));
+        let (indices, rgb) = self.map_impl(
+            reference,
+            analysis,
+            coherence,
+            None,
+            true,
+            true,
+            |_, _, px| scorer.push_rgb(px),
+        )?;
+        let score = scorer.finish()?;
+        Some((indices, rgb.expect("rgb requested"), score))
     }
 
     #[cfg(test)]
@@ -458,10 +489,15 @@ impl<'a> Mapper<'a> {
         debug_assert!(reference.alpha.is_none());
         self.captured_tiles.clear();
         let mut scorer = context.start();
-        let (indices, rgb) =
-            self.map_impl(reference, analysis, coherence, None, true, |i, value| {
-                scorer.push(i, value)
-            })?;
+        let (indices, rgb) = self.map_impl(
+            reference,
+            analysis,
+            coherence,
+            None,
+            true,
+            true,
+            |i, value, _| scorer.push(i, value),
+        )?;
         Some((indices, rgb.expect("rgb requested"), scorer.finish()))
     }
 
@@ -576,27 +612,33 @@ impl<'a> Mapper<'a> {
                     let w = u64::from(weights[i]);
                     let orig = analysis.colors.at(i);
                     let t0 = u64::from(has_left && c0 != left) + u64::from(has_up && c0 != up);
-                    let mut best = (distance(values[usize::from(c0)], orig) * w + coh * t0, c0);
+                    let e0 = distance(values[usize::from(c0)], orig) * w;
+                    let mut best = (e0 + coh * t0, c0, e0);
                     if c1 != c0 {
                         let t1 = u64::from(has_left && c1 != left) + u64::from(has_up && c1 != up);
-                        best =
-                            best.min((distance(values[usize::from(c1)], orig) * w + coh * t1, c1));
+                        let e1 = distance(values[usize::from(c1)], orig) * w;
+                        if (e1 + coh * t1, c1) < (best.0, best.1) {
+                            best = (e1 + coh * t1, c1, e1);
+                        }
                     }
                     if has_left && left != c0 && left != c1 {
                         let tl = u64::from(has_up && left != up);
-                        best = best.min((
-                            distance(values[usize::from(left)], orig) * w + coh * tl,
-                            left,
-                        ));
+                        let el = distance(values[usize::from(left)], orig) * w;
+                        if (el + coh * tl, left) < (best.0, best.1) {
+                            best = (el + coh * tl, left, el);
+                        }
                     }
                     if has_up && up != c0 && up != c1 && (!has_left || up != left) {
                         let tu = u64::from(has_left);
-                        best =
-                            best.min((distance(values[usize::from(up)], orig) * w + coh * tu, up));
+                        let eu = distance(values[usize::from(up)], orig) * w;
+                        if (eu + coh * tu, up) < (best.0, best.1) {
+                            best = (eu + coh * tu, up, eu);
+                        }
                     }
                     let chosen = best.1;
                     indices.push(chosen);
-                    if !scorer.push(i, values[usize::from(chosen)]) {
+                    if !scorer.push_precomputed(w, best.2, orig[0] - values[usize::from(chosen)][0])
+                    {
                         return None;
                     }
                     i += 1;
@@ -606,15 +648,21 @@ impl<'a> Mapper<'a> {
             self.captured_tiles = tiles;
             return Some((indices, score));
         }
-        let (indices, _) =
-            self.map_impl(reference, analysis, coherence, None, false, |i, value| {
-                scorer.push(i, value)
-            })?;
+        let (indices, _) = self.map_impl(
+            reference,
+            analysis,
+            coherence,
+            None,
+            false,
+            true,
+            |i, value, _| scorer.push(i, value),
+        )?;
         let (score, tiles) = scorer.finish_with_tiles();
         self.captured_tiles = tiles;
         Some((indices, score))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn map_impl(
         &mut self,
         reference: &Reference,
@@ -622,18 +670,32 @@ impl<'a> Mapper<'a> {
         coherence: u32,
         nearest_indices: Option<&[u8]>,
         build_rgb: bool,
-        mut accept: impl FnMut(usize, [i32; 3]) -> bool,
+        start_small: bool,
+        mut accept: impl FnMut(usize, [i32; 3], [u8; 3]) -> bool,
     ) -> Option<(Vec<u8>, Option<RgbImage>)> {
         let width = reference.pixels.width() as usize;
         let len = analysis.colors.len();
         // Start small when early-rejection scoring can abort on the first tile row.
-        let mut indices = Vec::with_capacity((width * 16).min(len));
-        let mut rgb =
-            build_rgb.then(|| RgbImage::new(reference.pixels.width(), reference.pixels.height()));
+        let mut indices = Vec::with_capacity(if start_small {
+            (width * 16).min(len)
+        } else {
+            len
+        });
+        let mut rgb_raw = if build_rgb {
+            Vec::with_capacity(if start_small {
+                (width * 16 * 3).min(len * 3)
+            } else {
+                len * 3
+            })
+        } else {
+            Vec::new()
+        };
+        let alpha_raw = reference.alpha.as_ref().map(|a| a.as_raw().as_slice());
+        let weights = &analysis.weights;
         for (i, pixel) in reference.pixels.pixels().enumerate() {
             let left = if i % width > 0 { indices[i - 1] } else { 0 };
             let up = if i >= width { indices[i - width] } else { 0 };
-            let weight = u64::from(analysis.weights[i]);
+            let weight = u64::from(weights[i]);
             let mut mask = if let Some(nearest) = nearest_indices {
                 let index = nearest[i];
                 let mut m = [0u64; 4];
@@ -670,7 +732,7 @@ impl<'a> Mapper<'a> {
                         nearest = nearest.min(distance(self.values[word * 64 + bit], original));
                     }
                 }
-                nearest.max(self.neighbor_ceiling[usize::from(analysis.weights[i])])
+                nearest.max(self.neighbor_ceiling[usize::from(weights[i])])
             } else {
                 u64::MAX
             };
@@ -686,8 +748,8 @@ impl<'a> Mapper<'a> {
                         continue;
                     }
                     let mut error = raw_error * weight;
-                    if let Some(alpha) = &reference.alpha {
-                        let a = u64::from(alpha.as_raw()[i]);
+                    if let Some(alpha) = alpha_raw {
+                        let a = u64::from(alpha[i]);
                         error = error * a * a / (255 * 255);
                     }
                     let transitions = u64::from(i % width > 0 && index != left)
@@ -697,18 +759,25 @@ impl<'a> Mapper<'a> {
             }
             let chosen = best.1;
             indices.push(chosen);
-            if let Some(rgb) = rgb.as_mut() {
-                let mapped = if reference.alpha.as_ref().is_some_and(|a| a.as_raw()[i] == 0) {
-                    *pixel // Preserve invisible RGB, independent of the mapped index.
+            let mapped_rgb = if build_rgb {
+                let px = if alpha_raw.is_some_and(|a| a[i] == 0) {
+                    pixel.0 // Preserve invisible RGB, independent of the mapped index.
                 } else {
-                    image::Rgb(self.palette[usize::from(chosen)])
+                    self.palette[usize::from(chosen)]
                 };
-                rgb.put_pixel((i % width) as u32, (i / width) as u32, mapped);
-            }
-            if !accept(i, self.values[usize::from(chosen)]) {
+                rgb_raw.extend_from_slice(&px);
+                px
+            } else {
+                [0; 3]
+            };
+            if !accept(i, self.values[usize::from(chosen)], mapped_rgb) {
                 return None;
             }
         }
+        let rgb = build_rgb.then(|| {
+            RgbImage::from_raw(reference.pixels.width(), reference.pixels.height(), rgb_raw)
+                .expect("mapped RGB length matches dimensions")
+        });
         Some((indices, rgb))
     }
 }

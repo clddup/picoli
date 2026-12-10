@@ -15,6 +15,7 @@ use image::RgbImage;
 use jpeg_encoder::CoefficientRateModel;
 use std::collections::BTreeMap;
 use zune_jpeg::QuantizedCoefficients;
+#[cfg(test)]
 const Q: i128 = 256 * (1 << 14);
 const EIGEN: [i128; 8] = [0, 9977, 38390, 80913, 131072, 181231, 223754, 252167];
 #[derive(Default)]
@@ -105,8 +106,7 @@ pub fn build_bounded(
             let w = analysis.weights[i];
             let p = current.get_pixel(x as u32, y as u32).0;
             (a[t], b[t]) = factors(analysis.colors.at(i), p, w);
-            let error =
-                i128::from(u64::from(w) * distance(analysis.colors.at(i), color(p))) * Q * Q;
+            let error = i128::from(u64::from(w) * distance(analysis.colors.at(i), color(p))) << 44;
             base_pixel += error;
             if critical {
                 base_tile += error;
@@ -139,10 +139,10 @@ pub fn build_bounded(
             let entry = hist[natural].entry(key).or_default();
             entry.weight += block_weight;
             entry.pixel_a += i128::from(pa);
-            entry.pixel_b -= 2 * Q * i128::from(pb);
+            entry.pixel_b -= i128::from(pb) << 23;
             if critical {
                 entry.tile_a += i128::from(pa);
-                entry.tile_b -= 2 * Q * i128::from(pb);
+                entry.tile_b -= i128::from(pb) << 23;
             }
             for (total, &delta) in entry.rate.iter_mut().zip(&deltas[natural]) {
                 *total += i64::from(delta);

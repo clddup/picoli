@@ -268,9 +268,9 @@ fn refine_impl(
     if !admitted(peak, analysis.memory_budget_bytes) {
         return Ok(());
     }
-    // Use level 12 on small/medium filtered payloads (fast enough at <=512 KiB
-    // and avoids level-10 regressions on repetitive graphics), and level 10
-    // (near-optimal parsing, ~3x faster than level 12) on larger payloads.
+    // Use level 12 up to 512 KiB (preserving full near-optimal compression on
+    // icons, diagrams and screenshots), and level 10 above 512 KiB where level
+    // 12 gets noticeably slower for negligible savings.
     let level = match fixed_level {
         Some(lvl) => lvl,
         None => {

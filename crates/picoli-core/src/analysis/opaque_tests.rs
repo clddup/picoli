@@ -161,9 +161,72 @@ fn fused_mapping_matches_full_mapping_and_scoring_even_after_early_rejections() 
                                 assert_eq!(actual_rgb, rgb);
                                 same(&score, &full);
                             }
+                            let (scored_indices, zero_dists, fast_score) = fused
+                                .map_scored_indices_cached(
+                                    &reference,
+                                    &analysis,
+                                    coherence,
+                                    None,
+                                    coherence == 0,
+                                    &context,
+                                )
+                                .unwrap_or_else(|| (Vec::new(), None, full.clone()));
+                            if limits.accepts(&full) {
+                                assert_eq!(scored_indices, indices);
+                                same(&fast_score, &full);
+                                if let Some(dists) = zero_dists {
+                                    assert_eq!(dists.len(), width as usize * height as usize);
+                                }
+                            } else {
+                                assert!(scored_indices.is_empty());
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn push_precomputed_row_matches_streaming_push_bit_for_bit() {
+    for (width, height) in [(1, 1), (16, 16), (17, 19), (33, 32)] {
+        let source = RgbImage::from_fn(width, height, |x, y| {
+            Rgb([
+                (x * 71 + y * 23) as u8,
+                (x * 7 + y * 19) as u8,
+                (x * 43 + y * 13) as u8,
+            ])
+        });
+        let analysis = Analysis::new(&source).unwrap();
+        let candidate = RgbImage::from_fn(width, height, |x, y| {
+            let p = source.get_pixel(x, y).0;
+            Rgb([p[0].wrapping_add(11), p[1].wrapping_sub(7), p[2] ^ 19])
+        });
+        let full = analysis.score(&candidate).unwrap();
+        for strength in [0, 50, 100] {
+            let limits = Strength::new(strength).unwrap().limits();
+            let context = OpaqueContext::new(&analysis, limits).unwrap();
+            let mut scorer = context.start();
+            let mut row_err = vec![0u32; width as usize];
+            let mut row_res = vec![0i32; width as usize];
+            let mut accepted = true;
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let i = y * width as usize + x;
+                    let r = analysis.colors.at(i);
+                    let c = color(candidate.get_pixel(x as u32, y as u32).0);
+                    row_err[x] = (u64::from(analysis.weights[i]) * super::distance(r, c)) as u32;
+                    row_res[x] = r[0] - c[0];
+                }
+                if !scorer.push_precomputed_row(&row_err, &row_res) {
+                    accepted = false;
+                    break;
+                }
+            }
+            assert_eq!(accepted, limits.accepts(&full));
+            if accepted {
+                same(&scorer.finish(), &full);
             }
         }
     }

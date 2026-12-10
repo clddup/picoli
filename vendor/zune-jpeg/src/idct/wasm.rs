@@ -164,6 +164,78 @@ fn idct_half_horizontal(cols: [v128; 8]) -> [v128; 8] {
     ]
 }
 
+#[inline(always)]
+unsafe fn fill_dc_1x1_wasm(dc: i32, out_vector: &mut [i16], stride: usize) {
+    let coeff = ((dc.wrapping_add(4).wrapping_add(1024) >> 3).clamp(0, 255)) as i16;
+    let fill = i16x8_splat(coeff);
+    unsafe {
+        let out_ptr = out_vector.as_mut_ptr();
+        for row in 0..8 {
+            v128_store(out_ptr.add(row * stride).cast::<v128>(), fill);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn idct_wasm_rows(rows: [(v128, v128); 8], dc: i32, out_vector: &mut [i16], stride: usize) {
+    let [
+        (r0_l, r0_h),
+        (r1_l, r1_h),
+        (r2_l, r2_h),
+        (r3_l, r3_h),
+        (r4_l, r4_h),
+        (r5_l, r5_h),
+        (r6_l, r6_h),
+        (r7_l, r7_h),
+    ] = rows;
+
+    let ac_or = v128_or(
+        v128_or(
+            v128_or(i32x4_replace_lane::<0>(r0_l, 0), r0_h),
+            v128_or(r1_l, r1_h),
+        ),
+        v128_or(v128_or(r2_l, r2_h), v128_or(r3_l, r3_h)),
+    );
+    let ac_or2 = v128_or(
+        v128_or(v128_or(r4_l, r4_h), v128_or(r5_l, r5_h)),
+        v128_or(v128_or(r6_l, r6_h), v128_or(r7_l, r7_h)),
+    );
+    if !v128_any_true(v128_or(ac_or, ac_or2)) {
+        unsafe {
+            fill_dc_1x1_wasm(dc, out_vector, stride);
+        }
+        return;
+    }
+
+    let v_l = idct_half_vertical([r0_l, r1_l, r2_l, r3_l, r4_l, r5_l, r6_l, r7_l]);
+    let v_h = idct_half_vertical([r0_h, r1_h, r2_h, r3_h, r4_h, r5_h, r6_h, r7_h]);
+
+    let tl = transpose_4x4(v_l[0], v_l[1], v_l[2], v_l[3]);
+    let bl = transpose_4x4(v_l[4], v_l[5], v_l[6], v_l[7]);
+    let tr = transpose_4x4(v_h[0], v_h[1], v_h[2], v_h[3]);
+    let br = transpose_4x4(v_h[4], v_h[5], v_h[6], v_h[7]);
+
+    let h_top = idct_half_horizontal([tl[0], tl[1], tl[2], tl[3], tr[0], tr[1], tr[2], tr[3]]);
+    let h_bot = idct_half_horizontal([bl[0], bl[1], bl[2], bl[3], br[0], br[1], br[2], br[3]]);
+
+    let out_top_l = transpose_4x4(h_top[0], h_top[1], h_top[2], h_top[3]);
+    let out_top_h = transpose_4x4(h_top[4], h_top[5], h_top[6], h_top[7]);
+    let out_bot_l = transpose_4x4(h_bot[0], h_bot[1], h_bot[2], h_bot[3]);
+    let out_bot_h = transpose_4x4(h_bot[4], h_bot[5], h_bot[6], h_bot[7]);
+
+    unsafe {
+        let out_ptr = out_vector.as_mut_ptr();
+        for row in 0..4 {
+            let packed = i16x8_narrow_i32x4(out_top_l[row], out_top_h[row]);
+            v128_store(out_ptr.add(row * stride).cast::<v128>(), packed);
+        }
+        for row in 0..4 {
+            let packed = i16x8_narrow_i32x4(out_bot_l[row], out_bot_h[row]);
+            v128_store(out_ptr.add((row + 4) * stride).cast::<v128>(), packed);
+        }
+    }
+}
+
 /// SAFETY: Only operates on fixed 64-element `[i32; 64]` input and checks
 /// `out_vector` capacity before storing 8-element `i16` rows.
 pub unsafe fn idct_wasm(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
@@ -175,63 +247,84 @@ pub unsafe fn idct_wasm(in_vector: &mut [i32; 64], out_vector: &mut [i16], strid
 
     unsafe {
         let ptr = in_vector.as_ptr().cast::<v128>();
-        let r0_l = v128_load(ptr);
-        let r0_h = v128_load(ptr.add(1));
-        let r1_l = v128_load(ptr.add(2));
-        let r1_h = v128_load(ptr.add(3));
-        let r2_l = v128_load(ptr.add(4));
-        let r2_h = v128_load(ptr.add(5));
-        let r3_l = v128_load(ptr.add(6));
-        let r3_h = v128_load(ptr.add(7));
-        let r4_l = v128_load(ptr.add(8));
-        let r4_h = v128_load(ptr.add(9));
-        let r5_l = v128_load(ptr.add(10));
-        let r5_h = v128_load(ptr.add(11));
-        let r6_l = v128_load(ptr.add(12));
-        let r6_h = v128_load(ptr.add(13));
-        let r7_l = v128_load(ptr.add(14));
-        let r7_h = v128_load(ptr.add(15));
+        let rows = [
+            (v128_load(ptr), v128_load(ptr.add(1))),
+            (v128_load(ptr.add(2)), v128_load(ptr.add(3))),
+            (v128_load(ptr.add(4)), v128_load(ptr.add(5))),
+            (v128_load(ptr.add(6)), v128_load(ptr.add(7))),
+            (v128_load(ptr.add(8)), v128_load(ptr.add(9))),
+            (v128_load(ptr.add(10)), v128_load(ptr.add(11))),
+            (v128_load(ptr.add(12)), v128_load(ptr.add(13))),
+            (v128_load(ptr.add(14)), v128_load(ptr.add(15))),
+        ];
+        idct_wasm_rows(rows, in_vector[0], out_vector, stride);
+    }
+}
 
-        let ac_or = v128_or(
-            v128_or(
-                v128_or(i32x4_replace_lane::<0>(r0_l, 0), r0_h),
-                v128_or(r1_l, r1_h),
-            ),
-            v128_or(v128_or(r2_l, r2_h), v128_or(r3_l, r3_h)),
+/// Dequantize a 64-element natural-order quantized block and perform bit-exact
+/// WASM SIMD128 IDCT directly into `out_vector` without a `[i32; 64]` spill.
+///
+/// SAFETY: Caller must guarantee `wasm32` + `simd128`; slice bounds are checked.
+#[cfg(feature = "experimental-coefficients")]
+pub(crate) unsafe fn dequantize_idct_wasm(
+    qt_slice: &[i16],
+    qt_table: &[i32; 64],
+    out_vector: &mut [i16],
+    stride: usize,
+) {
+    let needed = 7usize.saturating_mul(stride).saturating_add(8);
+    if qt_slice.len() < 64 || stride == 0 || out_vector.len() < needed {
+        let mut tmp = [0i32; 64];
+        for ((x, out), qt_val) in qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter()) {
+            *out = i32::from(*x) * qt_val;
+        }
+        scalar::idct_int(&mut tmp, out_vector, stride);
+        return;
+    }
+
+    unsafe {
+        let c_ptr = qt_slice.as_ptr().cast::<v128>();
+        let c0 = v128_load(c_ptr);
+        let c1 = v128_load(c_ptr.add(1));
+        let c2 = v128_load(c_ptr.add(2));
+        let c3 = v128_load(c_ptr.add(3));
+        let c4 = v128_load(c_ptr.add(4));
+        let c5 = v128_load(c_ptr.add(5));
+        let c6 = v128_load(c_ptr.add(6));
+        let c7 = v128_load(c_ptr.add(7));
+
+        let ac_lo = v128_or(
+            v128_or(i16x8_replace_lane::<0>(c0, 0), c1),
+            v128_or(c2, c3),
         );
-        let ac_or2 = v128_or(
-            v128_or(v128_or(r4_l, r4_h), v128_or(r5_l, r5_h)),
-            v128_or(v128_or(r6_l, r6_h), v128_or(r7_l, r7_h)),
-        );
-        if !v128_any_true(v128_or(ac_or, ac_or2)) {
-            scalar::idct_int_1x1(in_vector, out_vector, stride);
+        let ac_hi = v128_or(v128_or(c4, c5), v128_or(c6, c7));
+        if !v128_any_true(v128_or(ac_lo, ac_hi)) {
+            fill_dc_1x1_wasm(
+                i32::from(*qt_slice.get_unchecked(0)).wrapping_mul(qt_table[0]),
+                out_vector,
+                stride,
+            );
             return;
         }
 
-        let v_l = idct_half_vertical([r0_l, r1_l, r2_l, r3_l, r4_l, r5_l, r6_l, r7_l]);
-        let v_h = idct_half_vertical([r0_h, r1_h, r2_h, r3_h, r4_h, r5_h, r6_h, r7_h]);
-
-        let tl = transpose_4x4(v_l[0], v_l[1], v_l[2], v_l[3]);
-        let bl = transpose_4x4(v_l[4], v_l[5], v_l[6], v_l[7]);
-        let tr = transpose_4x4(v_h[0], v_h[1], v_h[2], v_h[3]);
-        let br = transpose_4x4(v_h[4], v_h[5], v_h[6], v_h[7]);
-
-        let h_top = idct_half_horizontal([tl[0], tl[1], tl[2], tl[3], tr[0], tr[1], tr[2], tr[3]]);
-        let h_bot = idct_half_horizontal([bl[0], bl[1], bl[2], bl[3], br[0], br[1], br[2], br[3]]);
-
-        let out_top_l = transpose_4x4(h_top[0], h_top[1], h_top[2], h_top[3]);
-        let out_top_h = transpose_4x4(h_top[4], h_top[5], h_top[6], h_top[7]);
-        let out_bot_l = transpose_4x4(h_bot[0], h_bot[1], h_bot[2], h_bot[3]);
-        let out_bot_h = transpose_4x4(h_bot[4], h_bot[5], h_bot[6], h_bot[7]);
-
-        let out_ptr = out_vector.as_mut_ptr();
-        for row in 0..4 {
-            let packed = i16x8_narrow_i32x4(out_top_l[row], out_top_h[row]);
-            v128_store(out_ptr.add(row * stride).cast::<v128>(), packed);
-        }
-        for row in 0..4 {
-            let packed = i16x8_narrow_i32x4(out_bot_l[row], out_bot_h[row]);
-            v128_store(out_ptr.add((row + 4) * stride).cast::<v128>(), packed);
-        }
+        let q_ptr = qt_table.as_ptr().cast::<v128>();
+        let deq_row = |c: v128, idx: usize| {
+            (
+                i32x4_mul(i32x4_extend_low_i16x8(c), v128_load(q_ptr.add(idx * 2))),
+                i32x4_mul(i32x4_extend_high_i16x8(c), v128_load(q_ptr.add(idx * 2 + 1))),
+            )
+        };
+        let rows = [
+            deq_row(c0, 0),
+            deq_row(c1, 1),
+            deq_row(c2, 2),
+            deq_row(c3, 3),
+            deq_row(c4, 4),
+            deq_row(c5, 5),
+            deq_row(c6, 6),
+            deq_row(c7, 7),
+        ];
+        let dc = i32x4_extract_lane::<0>(rows[0].0);
+        idct_wasm_rows(rows, dc, out_vector, stride);
     }
 }

@@ -417,16 +417,12 @@ impl StreamReconstructor {
         })
     }
 
-    pub fn reconstruct_rows(
+    fn prepare_tables(
         &mut self,
         luma_q: &[u16; 64],
         chroma_q: &[u16; 64],
-        coeffs: &mut [Vec<i16>; 3],
-        mut on_mcu_row: impl FnMut(usize, &mut [Vec<i16>; 3]),
-        mut on_rows: impl FnMut(&[u8]) -> bool,
-    ) -> Result<bool, DecodeErrors> {
-        use crate::mcu::DCT_BLOCK;
-
+        coeffs: [&[i16]; 3],
+    ) -> Result<(), DecodeErrors> {
         let luma_i32: [i32; 64] = core::array::from_fn(|i| i32::from(luma_q[i]));
         let chroma_i32: [i32; 64] = core::array::from_fn(|i| i32::from(chroma_q[i]));
         self.dec.components[0].quantization_table = luma_i32;
@@ -441,48 +437,98 @@ impl StreamReconstructor {
             }
             comp.idct_pos = 0;
         }
+        Ok(())
+    }
+
+    fn process_mcu_row(
+        &mut self,
+        mcu_row: usize,
+        coeffs: [&[i16]; 3],
+        tmp: &mut [i32; 64],
+        y_written: &mut usize,
+        on_rows: &mut impl FnMut(&[u8]) -> bool,
+    ) -> Result<bool, DecodeErrors> {
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        let _ = tmp;
+        for (pos, component) in self.dec.components.iter_mut().enumerate() {
+            let qt_table = &component.quantization_table;
+            let mcu_x = component.width_stride / 8;
+            let step = mcu_x * component.vertical_sample * 64;
+            let slice = &coeffs[pos][mcu_row * step..(mcu_row + 1) * step];
+            let temp_channel = &mut component.raw_coeff;
+            for k in 0..component.vertical_sample {
+                for j in 0..mcu_x {
+                    let start = j * 64 + k * mcu_x * 64;
+                    let qt_slice = &slice[start..start + 64];
+                    let sl = &mut temp_channel[component.idct_pos..];
+                    component.idct_pos += 8;
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    unsafe {
+                        let _ = tmp;
+                        crate::idct::wasm::dequantize_idct_wasm(
+                            qt_slice,
+                            qt_table,
+                            sl,
+                            component.width_stride,
+                        );
+                    }
+                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                    {
+                        for ((x, out), qt_val) in
+                            qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter())
+                        {
+                            *out = i32::from(*x) * qt_val;
+                        }
+                        (self.dec.idct_func)(tmp, sl, component.width_stride);
+                    }
+                }
+                component.idct_pos += 7 * component.width_stride;
+            }
+            component.idct_pos = 0;
+        }
+        let remaining_bytes = (self.h - *y_written).min(self.max_rows_per_mcu) * self.w * 3;
+        let mut local_px = 0usize;
+        self.dec.post_process(
+            &mut self.row_buf[..remaining_bytes],
+            mcu_row,
+            self.mcu_height,
+            self.w,
+            self.padded_width,
+            &mut local_px,
+            &mut self.upsampler_scratch_space,
+        )?;
+        *y_written += local_px / (self.w * 3);
+        Ok(!(local_px > 0 && !on_rows(&self.row_buf[..local_px])))
+    }
+
+    pub fn reconstruct_rows(
+        &mut self,
+        luma_q: &[u16; 64],
+        chroma_q: &[u16; 64],
+        coeffs: &mut [Vec<i16>; 3],
+        mut on_mcu_row: impl FnMut(usize, &mut [Vec<i16>; 3]),
+        mut on_rows: impl FnMut(&[u8]) -> bool,
+    ) -> Result<bool, DecodeErrors> {
+        use crate::mcu::DCT_BLOCK;
+
+        self.prepare_tables(
+            luma_q,
+            chroma_q,
+            [coeffs[0].as_slice(), coeffs[1].as_slice(), coeffs[2].as_slice()],
+        )?;
 
         let mut tmp = [0i32; DCT_BLOCK];
         let mut y_written = 0usize;
 
         for i in 0..self.mcu_height {
             on_mcu_row(i, coeffs);
-            for (pos, component) in self.dec.components.iter_mut().enumerate() {
-                let qt_table = &component.quantization_table;
-                let mcu_x = component.width_stride / 8;
-                let step = mcu_x * component.vertical_sample * 64;
-                let slice = &coeffs[pos][i * step..(i + 1) * step];
-                let temp_channel = &mut component.raw_coeff;
-                for k in 0..component.vertical_sample {
-                    for j in 0..mcu_x {
-                        let start = j * 64 + k * mcu_x * 64;
-                        let qt_slice = &slice[start..start + 64];
-                        for ((x, out), qt_val) in
-                            qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter())
-                        {
-                            *out = i32::from(*x) * qt_val;
-                        }
-                        let sl = &mut temp_channel[component.idct_pos..];
-                        component.idct_pos += 8;
-                        (self.dec.idct_func)(&mut tmp, sl, component.width_stride);
-                    }
-                    component.idct_pos += 7 * component.width_stride;
-                }
-                component.idct_pos = 0;
-            }
-            let remaining_bytes = (self.h - y_written).min(self.max_rows_per_mcu) * self.w * 3;
-            let mut local_px = 0usize;
-            self.dec.post_process(
-                &mut self.row_buf[..remaining_bytes],
+            if !self.process_mcu_row(
                 i,
-                self.mcu_height,
-                self.w,
-                self.padded_width,
-                &mut local_px,
-                &mut self.upsampler_scratch_space,
-            )?;
-            y_written += local_px / (self.w * 3);
-            if local_px > 0 && !on_rows(&self.row_buf[..local_px]) {
+                [coeffs[0].as_slice(), coeffs[1].as_slice(), coeffs[2].as_slice()],
+                &mut tmp,
+                &mut y_written,
+                &mut on_rows,
+            )? {
                 return Ok(false);
             }
         }
@@ -506,57 +552,11 @@ pub fn stream_reconstruct_progressive(
     use crate::mcu::DCT_BLOCK;
 
     let mut rec = StreamReconstructor::new(width, height, h_max, v_max)?;
-    let luma_i32: [i32; 64] = core::array::from_fn(|i| i32::from(luma_q[i]));
-    let chroma_i32: [i32; 64] = core::array::from_fn(|i| i32::from(chroma_q[i]));
-    rec.dec.components[0].quantization_table = luma_i32;
-    rec.dec.components[1].quantization_table = chroma_i32;
-    rec.dec.components[2].quantization_table = chroma_i32;
-    for (pos, comp) in rec.dec.components.iter_mut().enumerate() {
-        let step = (comp.width_stride / 8) * comp.vertical_sample * 64;
-        let expected = step.checked_mul(rec.mcu_height).ok_or_else(invalid)?;
-        if coeffs[pos].len() != expected {
-            return Err(invalid());
-        }
-    }
+    rec.prepare_tables(luma_q, chroma_q, coeffs)?;
     let mut tmp = [0i32; DCT_BLOCK];
     let mut y_written = 0usize;
     for i in 0..rec.mcu_height {
-        for (pos, component) in rec.dec.components.iter_mut().enumerate() {
-            let qt_table = &component.quantization_table;
-            let mcu_x = component.width_stride / 8;
-            let step = mcu_x * component.vertical_sample * 64;
-            let slice = &coeffs[pos][i * step..(i + 1) * step];
-            let temp_channel = &mut component.raw_coeff;
-            for k in 0..component.vertical_sample {
-                for j in 0..mcu_x {
-                    let start = j * 64 + k * mcu_x * 64;
-                    let qt_slice = &slice[start..start + 64];
-                    for ((x, out), qt_val) in
-                        qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter())
-                    {
-                        *out = i32::from(*x) * qt_val;
-                    }
-                    let sl = &mut temp_channel[component.idct_pos..];
-                    component.idct_pos += 8;
-                    (rec.dec.idct_func)(&mut tmp, sl, component.width_stride);
-                }
-                component.idct_pos += 7 * component.width_stride;
-            }
-            component.idct_pos = 0;
-        }
-        let remaining_bytes = (rec.h - y_written).min(rec.max_rows_per_mcu) * rec.w * 3;
-        let mut local_px = 0usize;
-        rec.dec.post_process(
-            &mut rec.row_buf[..remaining_bytes],
-            i,
-            rec.mcu_height,
-            rec.w,
-            rec.padded_width,
-            &mut local_px,
-            &mut rec.upsampler_scratch_space,
-        )?;
-        y_written += local_px / (rec.w * 3);
-        if local_px > 0 && !on_rows(&rec.row_buf[..local_px]) {
+        if !rec.process_mcu_row(i, coeffs, &mut tmp, &mut y_written, &mut on_rows)? {
             return Ok(false);
         }
     }

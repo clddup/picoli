@@ -13,11 +13,26 @@ use image::RgbImage;
 pub(crate) const STEPS: [u8; 7] = [2, 3, 4, 6, 8, 12, 16];
 
 pub(crate) fn steps(reference: &Reference) -> &'static [u8] {
-    let mut colors = std::collections::BTreeSet::new();
-    for p in reference.pixels.pixels() {
-        colors.insert(p.0);
-        if colors.len() > 256 {
-            return &STEPS;
+    const EMPTY: u32 = u32::MAX;
+    let mut table = [EMPTY; 512];
+    let mut unique = 0usize;
+    for px in reference.pixels.as_raw().chunks_exact(3) {
+        let color = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
+        let mut slot = ((color.wrapping_mul(0x9e37_79b1)) >> 23) as usize;
+        loop {
+            let entry = table[slot];
+            if entry == color {
+                break;
+            }
+            if entry == EMPTY {
+                unique += 1;
+                if unique > 256 {
+                    return &STEPS;
+                }
+                table[slot] = color;
+                break;
+            }
+            slot = (slot + 1) & 511;
         }
     }
     // The palette branch already handles discrete-color inputs. Do not invent
@@ -38,24 +53,36 @@ fn paeth(left: u8, up: u8, upper_left: u8) -> i16 {
     }
 }
 
+#[inline(always)]
+fn same_rgb(raw: &[u8], a: usize, b: usize) -> bool {
+    raw[a] == raw[b] && raw[a + 1] == raw[b + 1] && raw[a + 2] == raw[b + 2]
+}
+
 fn has_flat_runs(raw: &[u8], width: usize) -> bool {
     let pixels = raw.len() / 3;
     let stride = pixels.div_ceil(4096).max(1);
     let (mut flat, mut samples) = (0usize, 0usize);
     for i in (0..pixels).step_by(stride) {
         let px = i * 3;
-        let same_left = i % width > 0 && raw[px..px + 3] == raw[px - 3..px];
-        let same_up = i >= width && raw[px..px + 3] == raw[px - width * 3..px - width * 3 + 3];
+        let same_left = i % width > 0 && same_rgb(raw, px, px - 3);
+        let same_up = i >= width && same_rgb(raw, px, px - width * 3);
         flat += usize::from(same_left || same_up);
         samples += 1;
     }
     samples > 0 && flat * 2 >= samples
 }
 
-fn map_impl(
+#[inline(always)]
+fn quantize_channel(src: u8, predicted: i16, table: &[i16; 511]) -> u8 {
+    let residual = i16::from(src) - predicted;
+    let quantized = table[(residual + 255) as usize];
+    (predicted + quantized).clamp(0, 255) as u8
+}
+
+fn map_rows(
     reference: &Reference,
     step: u8,
-    mut accept: impl FnMut(usize, [u8; 3]) -> bool,
+    mut accept_row: impl FnMut(usize, &[u8]) -> bool,
 ) -> Result<Option<RgbImage>, Error> {
     if !(1..=16).contains(&step) {
         return Err(Error::Argument("predictive step must be 1..=16"));
@@ -74,7 +101,7 @@ fn map_impl(
     let src_raw = source.as_raw();
     let alpha_raw = reference.alpha.as_ref().map(|a| a.as_raw().as_slice());
     let preserve_flat = step > 1 && alpha_raw.is_none() && has_flat_runs(src_raw, width);
-    let mut dst_raw = vec![0u8; src_raw.len()];
+    let mut dst_raw = Vec::with_capacity(src_raw.len());
     let step_i16 = i16::from(step);
     let half_step = step_i16 / 2;
     // Every reconstructed neighbor is an 8-bit sample. Compute the exact signed
@@ -86,70 +113,68 @@ fn map_impl(
 
     for y in 0..height {
         let row_off = y * stride;
-        let prev_off = row_off.saturating_sub(stride);
-        for x in 0..width {
-            let p_idx = y * width + x;
-            let px = row_off + x * 3;
-            let rgb = if alpha_raw.is_some_and(|a| a[p_idx] == 0)
-                || (preserve_flat
-                    && ((x > 0 && src_raw[px..px + 3] == src_raw[px - 3..px])
-                        || (y > 0 && src_raw[px..px + 3] == src_raw[px - stride..px - stride + 3])))
-            {
-                let r = src_raw[px];
-                let g = src_raw[px + 1];
-                let b = src_raw[px + 2];
-                dst_raw[px] = r;
-                dst_raw[px + 1] = g;
-                dst_raw[px + 2] = b;
-                [r, g, b]
+        dst_raw.resize(row_off + stride, 0);
+        let transparent_row = alpha_raw.map(|a| &a[y * width..(y + 1) * width]);
+
+        if y == 0 {
+            if transparent_row.is_some_and(|a| a[0] == 0) {
+                dst_raw[row_off..row_off + 3].copy_from_slice(&src_raw[row_off..row_off + 3]);
             } else {
-                let mut out = [0u8; 3];
-                if y == 0 {
-                    if x == 0 {
-                        for c in 0..3 {
-                            let residual = i16::from(src_raw[px + c]);
-                            let quantized = quantized_residual[(residual + 255) as usize];
-                            let v = quantized.clamp(0, 255) as u8;
-                            dst_raw[px + c] = v;
-                            out[c] = v;
-                        }
-                    } else {
-                        for c in 0..3 {
-                            let predicted = i16::from(dst_raw[px - 3 + c]);
-                            let residual = i16::from(src_raw[px + c]) - predicted;
-                            let quantized = quantized_residual[(residual + 255) as usize];
-                            let v = (predicted + quantized).clamp(0, 255) as u8;
-                            dst_raw[px + c] = v;
-                            out[c] = v;
-                        }
-                    }
-                } else if x == 0 {
-                    for c in 0..3 {
-                        let predicted = i16::from(dst_raw[prev_off + c]);
-                        let residual = i16::from(src_raw[px + c]) - predicted;
-                        let quantized = quantized_residual[(residual + 255) as usize];
-                        let v = (predicted + quantized).clamp(0, 255) as u8;
-                        dst_raw[px + c] = v;
-                        out[c] = v;
-                    }
+                for c in 0..3 {
+                    dst_raw[row_off + c] =
+                        quantize_channel(src_raw[row_off + c], 0, &quantized_residual);
+                }
+            }
+            for x in 1..width {
+                let px = row_off + x * 3;
+                if transparent_row.is_some_and(|a| a[x] == 0)
+                    || (preserve_flat && same_rgb(src_raw, px, px - 3))
+                {
+                    dst_raw[px..px + 3].copy_from_slice(&src_raw[px..px + 3]);
                 } else {
                     for c in 0..3 {
-                        let left = dst_raw[px - 3 + c];
-                        let up = dst_raw[prev_off + x * 3 + c];
-                        let upper_left = dst_raw[prev_off + (x - 1) * 3 + c];
-                        let predicted = paeth(left, up, upper_left);
-                        let residual = i16::from(src_raw[px + c]) - predicted;
-                        let quantized = quantized_residual[(residual + 255) as usize];
-                        let v = (predicted + quantized).clamp(0, 255) as u8;
-                        dst_raw[px + c] = v;
-                        out[c] = v;
+                        let predicted = i16::from(dst_raw[px - 3 + c]);
+                        dst_raw[px + c] =
+                            quantize_channel(src_raw[px + c], predicted, &quantized_residual);
                     }
                 }
-                out
-            };
-            if !accept(p_idx, rgb) {
-                return Ok(None);
             }
+        } else {
+            let prev_off = row_off - stride;
+            if transparent_row.is_some_and(|a| a[0] == 0)
+                || (preserve_flat && same_rgb(src_raw, row_off, prev_off))
+            {
+                dst_raw[row_off..row_off + 3].copy_from_slice(&src_raw[row_off..row_off + 3]);
+            } else {
+                for c in 0..3 {
+                    let predicted = i16::from(dst_raw[prev_off + c]);
+                    dst_raw[row_off + c] =
+                        quantize_channel(src_raw[row_off + c], predicted, &quantized_residual);
+                }
+            }
+            for x in 1..width {
+                let px = row_off + x * 3;
+                if transparent_row.is_some_and(|a| a[x] == 0)
+                    || (preserve_flat
+                        && (same_rgb(src_raw, px, px - 3) || same_rgb(src_raw, px, px - stride)))
+                {
+                    dst_raw[px..px + 3].copy_from_slice(&src_raw[px..px + 3]);
+                } else {
+                    let prev_px = prev_off + x * 3;
+                    for c in 0..3 {
+                        let predicted = paeth(
+                            dst_raw[px - 3 + c],
+                            dst_raw[prev_px + c],
+                            dst_raw[prev_px - 3 + c],
+                        );
+                        dst_raw[px + c] =
+                            quantize_channel(src_raw[px + c], predicted, &quantized_residual);
+                    }
+                }
+            }
+        }
+        if !accept_row(y, &dst_raw[row_off..row_off + stride]) {
+            return Ok(None);
         }
     }
     let image = RgbImage::from_raw(source.width(), source.height(), dst_raw)
@@ -158,7 +183,7 @@ fn map_impl(
 }
 
 fn map(reference: &Reference, step: u8) -> Result<RgbImage, Error> {
-    map_impl(reference, step, |_, _| true)?
+    map_rows(reference, step, |_, _| true)?
         .ok_or(Error::Encoding("unbounded predictive map rejected".into()))
 }
 
@@ -211,10 +236,14 @@ pub(crate) fn search_bounded_with_target(
     // Probe largest quantization step first. On large images stop at the largest
     // accepted step; on smaller images evaluate all accepted steps so smooth
     // gradients can still pick an aligned smaller step.
+    let width = reference.pixels.width() as usize;
     for &step in steps.iter().rev() {
         let (mapped, score) = if let Some(ctx) = &opaque {
             let mut scorer = ctx.start();
-            let Some(mapped) = map_impl(reference, step, |i, rgb| scorer.push_rgb(i, rgb))? else {
+            let Some(mapped) = map_rows(reference, step, |y, row| {
+                scorer.push_rgb_rows(y * width, row)
+            })?
+            else {
                 continue;
             };
             (mapped, scorer.finish())
@@ -440,17 +469,19 @@ mod tests {
                     jpeg_metadata: Default::default(),
                 };
                 for step in 1..=16 {
-                    for stop in [0, (width * height / 2) as usize, (width * height) as usize] {
+                    let w = width as usize;
+                    for stop_row in [0, (height as usize) / 2, (height as usize) - 1] {
+                        let stop_px = stop_row * w + (w - 1);
                         let mut before = Vec::new();
                         let mut after = Vec::new();
                         let a = map_impl_original(&reference, step, |i, rgb| {
-                            before.push((i, rgb));
-                            i < stop
+                            before.extend_from_slice(&rgb);
+                            i < stop_px
                         })
                         .unwrap();
-                        let b = map_impl(&reference, step, |i, rgb| {
-                            after.push((i, rgb));
-                            i < stop
+                        let b = map_rows(&reference, step, |y, row| {
+                            after.extend_from_slice(row);
+                            y < stop_row
                         })
                         .unwrap();
                         assert_eq!(a, b, "step={step} alpha={alpha} {width}x{height}");

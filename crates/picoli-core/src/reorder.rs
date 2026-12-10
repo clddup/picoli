@@ -272,22 +272,35 @@ pub(crate) fn prepare_opaque_order(
         return Ok((colors.to_vec(), "direct-original", "auto"));
     }
     let w = width as usize;
-    let mut frequency = vec![0u64; count];
-    let mut edges = vec![0u64; count * count];
-    for (i, &a) in indices.iter().enumerate() {
-        frequency[usize::from(a)] += 1;
-        if !i.is_multiple_of(w) {
-            let b = indices[i - 1];
-            if a != b {
-                edges[usize::from(a) * count + usize::from(b)] += 1;
-                edges[usize::from(b) * count + usize::from(a)] += 1;
+    let h = height as usize;
+    let mut frequency = vec![0u32; count];
+    let mut edges = vec![0u32; count * count];
+    for y in 0..h {
+        let row_off = y * w;
+        let a0 = usize::from(indices[row_off]);
+        frequency[a0] += 1;
+        if y > 0 {
+            let b = usize::from(indices[row_off - w]);
+            if a0 != b {
+                edges[a0 * count + b] += 1;
+                edges[b * count + a0] += 1;
             }
         }
-        if i >= w {
-            let b = indices[i - w];
-            if a != b {
-                edges[usize::from(a) * count + usize::from(b)] += 1;
-                edges[usize::from(b) * count + usize::from(a)] += 1;
+        for x in 1..w {
+            let i = row_off + x;
+            let a = usize::from(indices[i]);
+            frequency[a] += 1;
+            let b_left = usize::from(indices[i - 1]);
+            if a != b_left {
+                edges[a * count + b_left] += 1;
+                edges[b_left * count + a] += 1;
+            }
+            if y > 0 {
+                let b_up = usize::from(indices[i - w]);
+                if a != b_up {
+                    edges[a * count + b_up] += 1;
+                    edges[b_up * count + a] += 1;
+                }
             }
         }
     }

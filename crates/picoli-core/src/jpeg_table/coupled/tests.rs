@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     Reference,
-    jpeg_table::coefficient_io::{self, Coding},
+    jpeg_table::{
+        coefficient_io::{self, Coding},
+        model,
+    },
 };
 use image::Rgb;
 use jpeg_encoder::{ColorType, Encoder, QuantizationTableType};
@@ -29,9 +32,8 @@ fn rejecting_the_best_move_tries_the_next_ranked_choice_without_mutating_choices
     let (solution, info) = search(&curves, false, |choices, change| {
         assert_eq!(choices, &[0, 0]);
         calls.push(change.first.1);
-        Ok(change.first.1 != 1)
-    })
-    .unwrap();
+        change.first.1 != 1
+    });
     assert_eq!(calls, vec![1, 2]);
     assert_eq!(solution.choices, vec![0, 2]);
     assert_eq!((info.trials, info.rejected, info.accepted), (2, 1, 1));
@@ -59,7 +61,7 @@ fn an_always_accepting_guard_reproduces_the_original_solver_including_pair_barri
     let curves = vec![vec![keep], vec![keep, credit], vec![keep, saving]];
     for paired in [false, true] {
         let expected = super::super::solver::solve(&curves, paired);
-        let (actual, info) = search(&curves, paired, |_, _| Ok(true)).unwrap();
+        let (actual, info) = search(&curves, paired, |_, _| true);
         assert_eq!(actual.choices, expected.choices);
         assert_eq!(actual.total, expected.total);
         assert_eq!(actual.exchanges, expected.exchanges);
@@ -112,7 +114,7 @@ fn brute(state: &State<'_>, choices: &[usize]) -> (Vec<i64>, i128, i128) {
     let (mut pixel, mut tile) = (0i128, 0i128);
     for (i, &d) in field.iter().enumerate() {
         let d = i128::from(d);
-        let [a, b] = state.factors[i];
+        let [a, b] = state.pixel_factor(i);
         let value = i128::from(a) * d * d - 2 * Q * i128::from(b) * d;
         pixel += value;
         if state.model.critical_tile == (i % state.width / 16, i / state.width / 16) {
@@ -168,8 +170,12 @@ fn incremental_joint_preview_and_commit_equal_full_frequency_field_with_odd_edge
             first: (active[0], 1),
             second: Some((active[1], 1)),
         },
+        Change {
+            first: (active[1], 1),
+            second: Some((active[0], 0)),
+        },
     ] {
-        let before = state.field.clone();
+        let before = state.flat_field();
         let mut next = choices.clone();
         next[change.first.0] = change.first.1;
         if let Some((g, b)) = change.second {
@@ -177,17 +183,17 @@ fn incremental_joint_preview_and_commit_equal_full_frequency_field_with_odd_edge
         }
         let (field, pixel, tile) = brute(&state, &next);
         assert_eq!(
-            state.preview(&choices, change).unwrap(),
+            state.preview(&choices, change),
             (pixel - state.pixel, tile - state.tile)
         );
-        let accepted = state.try_move(&choices, change).unwrap();
+        let accepted = state.try_move(&choices, change);
         assert_eq!(accepted, pixel <= 0 && tile <= 0);
         if accepted {
-            assert_eq!(state.field, field);
+            assert_eq!(state.flat_field(), field);
             assert_eq!((state.pixel, state.tile), (pixel, tile));
             choices = next;
         } else {
-            assert_eq!(state.field, before);
+            assert_eq!(state.flat_field(), before);
         }
     }
 }

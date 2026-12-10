@@ -113,6 +113,16 @@ impl Analysis {
         ]
     }
 
+    /// Return the exact zero-error score when `reference.pixels` equals the analysis source.
+    pub(crate) fn self_score(&self) -> Score {
+        Score {
+            weighted_pixel_error: 0.0,
+            weighted_edge_error: 0.0,
+            worst_tile_error: 0.0,
+            loss: 0.0,
+        }
+    }
+
     /// Candidate RGB is evaluated with the unchanged reference alpha. Encoding
     /// must preserve every alpha byte; transparency is never a quality knob.
     pub fn score(&self, candidate: &RgbImage) -> Result<Score, Error> {
@@ -151,6 +161,9 @@ impl Analysis {
     ) -> Result<Option<Score>, Error> {
         if candidate.dimensions() != self.dimensions {
             return Err(Error::Argument("score dimensions differ from analysis"));
+        }
+        if self.alpha.is_none() {
+            return Ok(opaque::score_image(self, candidate, limits));
         }
         let (w, h) = (self.dimensions.0 as usize, self.dimensions.1 as usize);
         let tile_width = w.div_ceil(16);

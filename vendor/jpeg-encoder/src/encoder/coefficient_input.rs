@@ -188,10 +188,11 @@ impl PreparedFdct {
                 if by < comp.rows {
                     for bx in 0..comp.cols {
                         let src = &comp.blocks[by * comp.cols + bx].data;
-                        let dst = &mut out[i][row_dst + bx * 64..row_dst + (bx + 1) * 64];
-                        for z in 0..64 {
-                            dst[z] = table.quantize(src[z], z);
-                        }
+                        let dst: &mut [i16; 64] = (&mut out[i]
+                            [row_dst + bx * 64..row_dst + (bx + 1) * 64])
+                            .try_into()
+                            .unwrap();
+                        table.quantize_block_64(src, dst);
                     }
                     if comp.cols < comp.block_width {
                         out[i][row_dst + comp.cols * 64..row_dst + comp.block_width * 64].fill(0);

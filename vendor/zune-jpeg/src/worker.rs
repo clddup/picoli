@@ -328,6 +328,21 @@ fn color_convert_ycbcr(
     let num_components = output_colorspace.num_components();
 
     let stride = width * num_components;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if output_colorspace == ColorSpace::RGB && width >= 16 {
+        for (((y_width, cb_width), cr_width), out) in mcu_block[0]
+            .chunks_exact(padded_width)
+            .zip(mcu_block[1].chunks_exact(padded_width))
+            .zip(mcu_block[2].chunks_exact(padded_width))
+            .zip(output.chunks_exact_mut(stride))
+        {
+            crate::color_convert::wasm::ycbcr_to_rgb_row_wasm(
+                y_width, cb_width, cr_width, out, width,
+            );
+        }
+        return;
+    }
+
     // Allocate temporary buffer for small widths less than  16.
     let mut temp = [0; 64];
     // We need to chunk per width to ensure we can discard extra values at the end of the width.

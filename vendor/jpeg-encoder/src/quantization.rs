@@ -310,6 +310,58 @@ impl QuantizationTable {
 
         product as i16
     }
+
+    #[inline]
+    pub fn quantize_block_64(&self, src: &[i16; 64], dst: &mut [i16; 64]) {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let mut offset = 0usize;
+            while offset < 64 {
+                let s = &src[offset..offset + 8];
+                let r = &self.reciprocals[offset..offset + 8];
+                let c = &self.corrections[offset..offset + 8];
+                let v = i16x8(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
+                let v_lo = i32x4_extend_low_i16x8(v);
+                let v_hi = i32x4_extend_high_i16x8(v);
+
+                let r_lo = i32x4(r[0], r[1], r[2], r[3]);
+                let r_hi = i32x4(r[4], r[5], r[6], r[7]);
+                let c_lo = i32x4(c[0], c[1], c[2], c[3]);
+                let c_hi = i32x4(c[4], c[5], c[6], c[7]);
+
+                let prod_lo =
+                    i32x4_shr(i32x4_mul(i32x4_add(i32x4_abs(v_lo), c_lo), r_lo), SHIFT);
+                let prod_hi =
+                    i32x4_shr(i32x4_mul(i32x4_add(i32x4_abs(v_hi), c_hi), r_hi), SHIFT);
+
+                let sign_lo = i32x4_shr(v_lo, 31);
+                let sign_hi = i32x4_shr(v_hi, 31);
+
+                let out_lo = i32x4_sub(v128_xor(prod_lo, sign_lo), sign_lo);
+                let out_hi = i32x4_sub(v128_xor(prod_hi, sign_hi), sign_hi);
+
+                let packed = i16x8_narrow_i32x4(out_lo, out_hi);
+                let d = &mut dst[offset..offset + 8];
+                d[0] = i16x8_extract_lane::<0>(packed);
+                d[1] = i16x8_extract_lane::<1>(packed);
+                d[2] = i16x8_extract_lane::<2>(packed);
+                d[3] = i16x8_extract_lane::<3>(packed);
+                d[4] = i16x8_extract_lane::<4>(packed);
+                d[5] = i16x8_extract_lane::<5>(packed);
+                d[6] = i16x8_extract_lane::<6>(packed);
+                d[7] = i16x8_extract_lane::<7>(packed);
+                offset += 8;
+            }
+            return;
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            for z in 0..64 {
+                dst[z] = self.quantize(src[z], z);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -339,6 +391,42 @@ mod tests {
 
         for i in -255..255 {
             assert_eq!(i, q.quantize(i << 3, 0));
+        }
+    }
+
+    #[test]
+    fn test_quantize_block_64_matches_scalar() {
+        use alloc::boxed::Box;
+        for q in [1u8, 50, 100] {
+            for luma in [true, false] {
+                let table =
+                    QuantizationTable::new_with_quality(&QuantizationTableType::Default, q, luma);
+                let src: [i16; 64] = core::array::from_fn(|i| match i {
+                    0 => i16::MIN,
+                    1 => i16::MAX,
+                    2 => -1,
+                    3 => 0,
+                    _ => ((i as i16) * 257).wrapping_sub(8000),
+                });
+                let mut got = [0i16; 64];
+                table.quantize_block_64(&src, &mut got);
+                for (z, (&in_v, &got_v)) in src.iter().zip(got.iter()).enumerate() {
+                    assert_eq!(got_v, table.quantize(in_v, z), "mismatch at z={z}");
+                }
+            }
+        }
+        let custom = QuantizationTable::new_with_quality(
+            &QuantizationTableType::Custom(Box::new(core::array::from_fn(|i| {
+                ((i as u16) * 33 + 1).min(2048)
+            }))),
+            100,
+            true,
+        );
+        let src: [i16; 64] = core::array::from_fn(|i| (i as i16 - 32) * 1000);
+        let mut got = [0i16; 64];
+        custom.quantize_block_64(&src, &mut got);
+        for (z, (&in_v, &got_v)) in src.iter().zip(got.iter()).enumerate() {
+            assert_eq!(got_v, custom.quantize(in_v, z), "custom mismatch at z={z}");
         }
     }
 }

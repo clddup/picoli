@@ -72,16 +72,20 @@ fn convert_16_planes(y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16]) -> (v128, v1
     )
 }
 
-pub fn ycbcr_to_rgb_inner_16_wasm<const BGRA: bool>(
-    y: &[i16; 16],
-    cb: &[i16; 16],
-    cr: &[i16; 16],
-    output: &mut [u8],
-    pos: &mut usize,
+#[inline(always)]
+unsafe fn store_16_rgb_planes<const BGRA: bool>(
+    y_ptr: *const i16,
+    cb_ptr: *const i16,
+    cr_ptr: *const i16,
+    out_ptr: *mut u8,
 ) {
-    let opt = output[*pos..]
-        .get_mut(0..48)
-        .expect("Slice too small cannot write");
+    let (y, cb, cr) = unsafe {
+        (
+            y_ptr.cast::<[i16; 16]>().as_ref().unwrap_unchecked(),
+            cb_ptr.cast::<[i16; 16]>().as_ref().unwrap_unchecked(),
+            cr_ptr.cast::<[i16; 16]>().as_ref().unwrap_unchecked(),
+        )
+    };
     let (r, g, b) = convert_16_planes(y, cb, cr);
     let (c0, c2) = if BGRA { (b, r) } else { (r, b) };
 
@@ -98,12 +102,73 @@ pub fn ycbcr_to_rgb_inner_16_wasm<const BGRA: bool>(
         i8x16_shuffle::<26, 6, 7, 27, 8, 9, 28, 10, 11, 29, 12, 13, 30, 14, 15, 31>(c0g_hi, c2);
 
     unsafe {
-        let p = opt.as_mut_ptr().cast::<v128>();
+        let p = out_ptr.cast::<v128>();
         v128_store(p, out0);
         v128_store(p.add(1), out1);
         v128_store(p.add(2), out2);
     }
+}
+
+pub fn ycbcr_to_rgb_inner_16_wasm<const BGRA: bool>(
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    output: &mut [u8],
+    pos: &mut usize,
+) {
+    let opt = output[*pos..]
+        .get_mut(0..48)
+        .expect("Slice too small cannot write");
+    unsafe {
+        store_16_rgb_planes::<BGRA>(y.as_ptr(), cb.as_ptr(), cr.as_ptr(), opt.as_mut_ptr());
+    }
     *pos += 48;
+}
+
+/// Convert a full scanline of YCbCr `i16` planes directly to packed RGB24
+/// without per-16-pixel indirect function calls or redundant aligned-width tails.
+pub(crate) fn ycbcr_to_rgb_row_wasm(
+    y_row: &[i16],
+    cb_row: &[i16],
+    cr_row: &[i16],
+    out: &mut [u8],
+    width: usize,
+) {
+    if width < 16
+        || y_row.len() < width
+        || cb_row.len() < width
+        || cr_row.len() < width
+        || out.len() < width * 3
+    {
+        return;
+    }
+    let y_ptr = y_row.as_ptr();
+    let cb_ptr = cb_row.as_ptr();
+    let cr_ptr = cr_row.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let mut x = 0usize;
+    while x + 16 <= width {
+        unsafe {
+            store_16_rgb_planes::<false>(
+                y_ptr.add(x),
+                cb_ptr.add(x),
+                cr_ptr.add(x),
+                out_ptr.add(x * 3),
+            );
+        }
+        x += 16;
+    }
+    if x < width {
+        let tail_x = width - 16;
+        unsafe {
+            store_16_rgb_planes::<false>(
+                y_ptr.add(tail_x),
+                cb_ptr.add(tail_x),
+                cr_ptr.add(tail_x),
+                out_ptr.add(tail_x * 3),
+            );
+        }
+    }
 }
 
 pub fn ycbcr_to_rgba_inner_16_wasm<const BGRA: bool>(

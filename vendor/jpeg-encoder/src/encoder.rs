@@ -1381,6 +1381,9 @@ impl<W: JfifWrite> Encoder<W> {
 
                 if component.ac_huffman_table == table {
                     had_ac = true;
+                    if self.progressive_scan_huffman {
+                        continue;
+                    }
 
                     if let Some(scans) = self.progressive_scans {
                         for (start, end) in crate::progressive::ac_ranges(scans) {
@@ -1463,10 +1466,10 @@ impl<W: JfifWrite> Encoder<W> {
             assert!(had_dc, "Missing DC data for table {}", table);
             assert!(had_ac, "Missing AC data for table {}", table);
 
-            self.huffman_tables[table as usize] = (
-                HuffmanTable::new_optimized(dc_freq),
-                HuffmanTable::new_optimized(ac_freq),
-            );
+            self.huffman_tables[table as usize].0 = HuffmanTable::new_optimized(dc_freq);
+            if !self.progressive_scan_huffman {
+                self.huffman_tables[table as usize].1 = HuffmanTable::new_optimized(ac_freq);
+            }
         }
     }
 }
@@ -1546,19 +1549,9 @@ fn get_block_averaged(
     AlignedBlock::new(block)
 }
 
-fn get_num_bits(mut value: i16) -> u8 {
-    if value < 0 {
-        value = -value;
-    }
-
-    let mut num_bits = 0;
-
-    while value > 0 {
-        num_bits += 1;
-        value >>= 1;
-    }
-
-    num_bits
+#[inline(always)]
+fn get_num_bits(value: i16) -> u8 {
+    (16 - value.unsigned_abs().leading_zeros()) as u8
 }
 
 pub(crate) trait Operations {

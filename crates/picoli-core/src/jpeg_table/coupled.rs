@@ -2,7 +2,7 @@
 //! accumulated Q14/current-Jacobian field before each commit, including cross
 //! terms. This is exact only within that approximate model, not actual JPEG RGB.
 use super::{
-    model::{self, Model},
+    model::Model,
     projection::{self, basis::BASIS},
     solver::{Point, Solution, Total},
 };
@@ -66,8 +66,8 @@ fn offer(moves: &mut Vec<Move>, candidate: Move) {
 fn search(
     curves: &[Vec<Point>],
     paired: bool,
-    mut guard: impl FnMut(&[usize], Change) -> Result<bool, Error>,
-) -> Result<(Solution, Info), Error> {
+    mut guard: impl FnMut(&[usize], Change) -> bool,
+) -> (Solution, Info) {
     let mut choices = vec![0; curves.len()];
     let mut total = Total::default();
     let mut info = Info::default();
@@ -137,7 +137,7 @@ fn search(
         }
         for candidate in moves {
             info.trials += 1;
-            if guard(&choices, candidate.change)? {
+            if guard(&choices, candidate.change) {
                 choices[f] = candidate.change.first.1;
                 if let Some((g, b)) = candidate.change.second {
                     choices[g] = b;
@@ -149,23 +149,33 @@ fn search(
             info.rejected += 1;
         }
     }
-    Ok((
+    (
         Solution {
             choices,
             total,
             exchanges: info.accepted,
         },
         info,
-    ))
+    )
 }
 struct State<'a> {
     model: &'a Model,
+    #[cfg(test)]
     frame: &'a QuantizedCoefficients,
+    #[cfg(test)]
     width: usize,
+    #[cfg(test)]
     height: usize,
+    #[cfg(test)]
     cols: usize,
-    factors: Vec<[i32; 2]>,
-    field: Vec<i64>,
+    // Contiguous 8x8 blocks avoid per-pixel divisions and row-strided indexing;
+    // out-of-bounds pixels in odd edge blocks hold [0, 0] factors.
+    block_factors: Vec<[[i32; 2]; 64]>,
+    block_field: Vec<[i64; 64]>,
+    block_critical: Vec<bool>,
+    base_dequant: Vec<[i32; 64]>,
+    cur_dequant: Vec<[i32; 64]>,
+    scratch_steps: Vec<(i64, i64)>,
     pixel: i128,
     tile: i128,
 }
@@ -176,169 +186,314 @@ impl<'a> State<'a> {
         analysis: &Analysis,
         current: &RgbImage,
     ) -> Result<Self, Error> {
-        let (width, height) = current.dimensions();
-        let n = width as usize * height as usize;
-        let mut factors = Vec::new();
-        factors
-            .try_reserve_exact(n)
-            .map_err(|_| Error::Limit("coupled factors allocation failed"))?;
-        for (i, p) in current.pixels().enumerate() {
-            let (a, b) = projection::factors(analysis.colors.at(i), p.0, analysis.weights[i]);
-            factors.push([
-                i32::try_from(a).map_err(|_| Error::Limit("coupled quadratic factor overflow"))?,
-                i32::try_from(b).map_err(|_| Error::Limit("coupled linear factor overflow"))?,
-            ]);
+        let (width, height) = (current.width() as usize, current.height() as usize);
+        let cols = width.div_ceil(8);
+        let blocks = model.raw.len();
+        if frame.components.is_empty() || model.curves.len() < 64 {
+            return Err(Error::Argument("coupled model missing frame or curves"));
         }
-        let mut field = Vec::new();
-        field
-            .try_reserve_exact(n)
+        for curve in &model.curves {
+            for point in curve {
+                if !(1..=255).contains(&point.quantizer) {
+                    return Err(Error::Argument("coupled quantizer invalid"));
+                }
+            }
+        }
+        let mut block_factors = Vec::new();
+        block_factors
+            .try_reserve_exact(blocks)
+            .map_err(|_| Error::Limit("coupled factors allocation failed"))?;
+        let mut block_critical = Vec::new();
+        block_critical
+            .try_reserve_exact(blocks)
+            .map_err(|_| Error::Limit("coupled critical mask allocation failed"))?;
+        let mut base_dequant = Vec::new();
+        base_dequant
+            .try_reserve_exact(blocks)
+            .map_err(|_| Error::Limit("coupled dequant cache allocation failed"))?;
+        let mut scratch_steps = Vec::new();
+        scratch_steps
+            .try_reserve_exact(blocks)
+            .map_err(|_| Error::Limit("coupled step cache allocation failed"))?;
+
+        let block_stride = frame.components[0].block_width;
+        let q_table = &frame.components[0].quantization_table;
+        let coeffs = &frame.components[0].coefficients;
+        let current_raw = current.as_raw();
+        let all_ref = analysis.colors.slice();
+
+        for index in 0..blocks {
+            let (bx, by) = (index % cols, index / cols);
+            let first = (by * block_stride + bx) * 64;
+            let block_coeffs = coeffs
+                .get(first..first + 64)
+                .ok_or(Error::Argument("coupled frame coefficients truncated"))?;
+            base_dequant.push(core::array::from_fn(|f| {
+                i32::from(q_table[f]) * i32::from(block_coeffs[f])
+            }));
+            block_critical.push(model.critical_tile == (bx / 2, by / 2));
+
+            let mut bf = [[0i32; 2]; 64];
+            for y_in in 0..8usize {
+                let y = by * 8 + y_in;
+                if y >= height {
+                    break;
+                }
+                for x_in in 0..8usize {
+                    let x = bx * 8 + x_in;
+                    if x >= width {
+                        break;
+                    }
+                    let i = y * width + x;
+                    let px = i * 3;
+                    let rgb = [current_raw[px], current_raw[px + 1], current_raw[px + 2]];
+                    let (a, b) =
+                        projection::factors(all_ref[i].map(i32::from), rgb, analysis.weights[i]);
+                    bf[y_in * 8 + x_in] = [
+                        i32::try_from(a)
+                            .map_err(|_| Error::Limit("coupled quadratic factor overflow"))?,
+                        i32::try_from(b)
+                            .map_err(|_| Error::Limit("coupled linear factor overflow"))?,
+                    ];
+                }
+            }
+            block_factors.push(bf);
+        }
+
+        let mut block_field = Vec::new();
+        block_field
+            .try_reserve_exact(blocks)
             .map_err(|_| Error::Limit("coupled field allocation failed"))?;
-        field.resize(n, 0);
+        block_field.resize(blocks, [0i64; 64]);
+
+        let mut cur_dequant = Vec::new();
+        cur_dequant
+            .try_reserve_exact(blocks)
+            .map_err(|_| Error::Limit("coupled dequant cache allocation failed"))?;
+        cur_dequant.extend_from_slice(&base_dequant);
+
         Ok(Self {
             model,
+            #[cfg(test)]
             frame,
-            width: width as usize,
-            height: height as usize,
-            cols: (width as usize).div_ceil(8),
-            factors,
-            field,
+            #[cfg(test)]
+            width,
+            #[cfg(test)]
+            height,
+            #[cfg(test)]
+            cols,
+            block_factors,
+            block_field,
+            block_critical,
+            base_dequant,
+            cur_dequant,
+            scratch_steps,
             pixel: 0,
             tile: 0,
         })
     }
-    fn delta(&self, index: usize, f: usize, choice: usize) -> Result<i64, Error> {
+
+    #[cfg(test)]
+    fn flat_field(&self) -> Vec<i64> {
+        let mut out = vec![0i64; self.width * self.height];
+        for (index, field) in self.block_field.iter().enumerate() {
+            let (bx, by) = (index % self.cols, index / self.cols);
+            for (t, &v) in field.iter().enumerate() {
+                let (x, y) = (bx * 8 + t % 8, by * 8 + t / 8);
+                if x < self.width && y < self.height {
+                    out[y * self.width + x] = v;
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn pixel_factor(&self, i: usize) -> [i32; 2] {
+        let (x, y) = (i % self.width, i / self.width);
+        let index = (y / 8) * self.cols + (x / 8);
+        self.block_factors[index][(y % 8) * 8 + (x % 8)]
+    }
+
+    #[inline(always)]
+    fn delta(&self, index: usize, f: usize, choice: usize) -> i64 {
         let point = self.model.curves[f][choice];
         if point.retain {
-            return Ok(0);
+            return i64::from(self.base_dequant[index][f] - self.cur_dequant[index][f]);
         }
-        let coefficient = model::quantize(self.model.raw[index][f], point.quantizer)
-            .ok_or(Error::Argument("coupled quantizer invalid"))?;
-        let first =
-            (index / self.cols * self.frame.components[0].block_width + index % self.cols) * 64;
-        Ok(i64::from(point.quantizer) * i64::from(coefficient)
-            - i64::from(self.frame.components[0].quantization_table[f])
-                * i64::from(self.frame.components[0].coefficients[first + f]))
+        let q = point.quantizer;
+        let step = 8 * i32::from(q);
+        let value = i32::from(self.model.raw[index][f]);
+        let magnitude = (value.abs() + step / 2) / step;
+        let coefficient = if value < 0 { -magnitude } else { magnitude };
+        i64::from(i32::from(q) * coefficient - self.cur_dequant[index][f])
     }
-    fn step(&self, index: usize, choices: &[usize], change: Change) -> Result<(i64, i64), Error> {
+
+    #[inline(always)]
+    fn step(&self, index: usize, change: Change) -> (i64, i64) {
         let (f, a) = change.first;
-        let first = self.delta(index, f, a)? - self.delta(index, f, choices[f])?;
+        let first = self.delta(index, f, a);
         let second = if let Some((g, b)) = change.second {
-            self.delta(index, g, b)? - self.delta(index, g, choices[g])?
+            self.delta(index, g, b)
         } else {
             0
         };
-        Ok((first, second))
+        (first, second)
     }
-    fn visit(
-        &self,
-        choices: &[usize],
-        change: Change,
-        mut pixel: impl FnMut(usize, i64, bool),
-    ) -> Result<(), Error> {
-        let f = change.first.0;
-        let g = change.second.map_or(0, |p| p.0);
+
+    #[inline(always)]
+    fn accumulate_block(
+        bf: &[[i32; 2]; 64],
+        field: &[i64; 64],
+        basis_f: &[i16; 64],
+        basis_g: Option<&[i16; 64]>,
+        a: i64,
+        b: i64,
+    ) -> (i128, i128) {
+        let mut qa = 0i128;
+        let mut lb = 0i128;
+        if let Some(bg) = basis_g {
+            for t in 0..64 {
+                let step = a * i64::from(basis_f[t]) + b * i64::from(bg[t]);
+                let [fa, fb] = bf[t];
+                let old = field[t];
+                let quad_term =
+                    if old.unsigned_abs() < (1u64 << 30) && step.unsigned_abs() < (1u64 << 30) {
+                        mul_i64_i32((2 * old + step) * step, fa)
+                    } else {
+                        let d = i128::from(step);
+                        let old_w = i128::from(old);
+                        i128::from(fa) * ((2 * old_w + d) * d)
+                    };
+                let lin_term = if step.unsigned_abs() < (1u64 << 39) {
+                    i128::from(step * i64::from(fb))
+                } else {
+                    mul_i64_i32(step, fb)
+                };
+                qa += quad_term;
+                lb += lin_term;
+            }
+        } else {
+            for t in 0..64 {
+                let step = a * i64::from(basis_f[t]);
+                let [fa, fb] = bf[t];
+                let old = field[t];
+                let quad_term =
+                    if old.unsigned_abs() < (1u64 << 30) && step.unsigned_abs() < (1u64 << 30) {
+                        mul_i64_i32((2 * old + step) * step, fa)
+                    } else {
+                        let d = i128::from(step);
+                        let old_w = i128::from(old);
+                        i128::from(fa) * ((2 * old_w + d) * d)
+                    };
+                let lin_term = if step.unsigned_abs() < (1u64 << 39) {
+                    i128::from(step * i64::from(fb))
+                } else {
+                    mul_i64_i32(step, fb)
+                };
+                qa += quad_term;
+                lb += lin_term;
+            }
+        }
+        (qa, lb)
+    }
+
+    fn preview(&self, choices: &[usize], change: Change) -> (i128, i128) {
+        let (mut pixel_a, mut pixel_b, mut tile_a, mut tile_b) = (0i128, 0i128, 0i128, 0i128);
+        let (f, f_choice) = change.first;
         let basis_f = &BASIS[f];
-        if change.second.is_some() {
+        if let Some((g, g_choice)) = change.second {
             let basis_g = &BASIS[g];
             for index in 0..self.model.raw.len() {
-                let (a, b) = self.step(index, choices, change)?;
+                let a = self.delta(index, f, f_choice);
+                let b = self.delta(index, g, g_choice);
                 if a == 0 && b == 0 {
                     continue;
                 }
-                let (bx, by) = (index % self.cols, index / self.cols);
-                let critical = self.model.critical_tile == (bx / 2, by / 2);
-                for (t, (&fb, &gb)) in basis_f.iter().zip(basis_g).enumerate() {
-                    let (x, y) = (bx * 8 + t % 8, by * 8 + t / 8);
-                    if x >= self.width || y >= self.height {
-                        continue;
-                    }
-                    pixel(
-                        y * self.width + x,
-                        a * i64::from(fb) + b * i64::from(gb),
-                        critical,
-                    );
+                let (qa, lb) = Self::accumulate_block(
+                    &self.block_factors[index],
+                    &self.block_field[index],
+                    basis_f,
+                    Some(basis_g),
+                    a,
+                    b,
+                );
+                pixel_a += qa;
+                pixel_b += lb;
+                if self.block_critical[index] {
+                    tile_a += qa;
+                    tile_b += lb;
                 }
             }
         } else {
-            let (f_idx, f_choice) = change.first;
+            let point = self.model.curves[f][f_choice];
+            if point.retain && self.model.curves[f][choices[f]].retain {
+                return (0, 0);
+            }
             for index in 0..self.model.raw.len() {
-                let a = self.delta(index, f_idx, f_choice)?
-                    - self.delta(index, f_idx, choices[f_idx])?;
+                let a = self.delta(index, f, f_choice);
                 if a == 0 {
                     continue;
                 }
-                let (bx, by) = (index % self.cols, index / self.cols);
-                let critical = self.model.critical_tile == (bx / 2, by / 2);
-                for (t, &fb) in basis_f.iter().enumerate() {
-                    let (x, y) = (bx * 8 + t % 8, by * 8 + t / 8);
-                    if x >= self.width || y >= self.height {
-                        continue;
-                    }
-                    pixel(y * self.width + x, a * i64::from(fb), critical);
+                let (qa, lb) = Self::accumulate_block(
+                    &self.block_factors[index],
+                    &self.block_field[index],
+                    basis_f,
+                    None,
+                    a,
+                    0,
+                );
+                pixel_a += qa;
+                pixel_b += lb;
+                if self.block_critical[index] {
+                    tile_a += qa;
+                    tile_b += lb;
                 }
             }
         }
-        Ok(())
-    }
-    fn preview(&self, choices: &[usize], change: Change) -> Result<(i128, i128), Error> {
-        let (mut pixel_a, mut pixel_b, mut tile_a, mut tile_b) = (0i128, 0i128, 0i128, 0i128);
-        self.visit(choices, change, |i, step, critical| {
-            let old = self.field[i];
-            let [a, b] = self.factors[i];
-            let quad_term = match 2i64
-                .checked_mul(old)
-                .and_then(|v| v.checked_add(step))
-                .and_then(|v| v.checked_mul(step))
-            {
-                Some(q) => mul_i64_i32(q, a),
-                None => {
-                    let d = i128::from(step);
-                    let old_w = i128::from(old);
-                    i128::from(a) * ((2 * old_w + d) * d)
-                }
-            };
-            let lin_term = mul_i64_i32(step, b);
-            pixel_a += quad_term;
-            pixel_b += lin_term;
-            if critical {
-                tile_a += quad_term;
-                tile_b += lin_term;
-            }
-        })?;
         // 2 * Q == 2 * 256 * (1 << 14) == (1 << 23).
-        Ok((pixel_a - (pixel_b << 23), tile_a - (tile_b << 23)))
+        (pixel_a - (pixel_b << 23), tile_a - (tile_b << 23))
     }
-    fn try_move(&mut self, choices: &[usize], change: Change) -> Result<bool, Error> {
-        let (pixel, tile) = self.preview(choices, change)?;
+
+    fn try_move(&mut self, choices: &[usize], change: Change) -> bool {
+        let (pixel, tile) = self.preview(choices, change);
         if self.pixel + pixel > 0 || self.tile + tile > 0 {
-            return Ok(false);
+            return false;
         }
-        // Compute every step fallibly before mutation. The small per-block cache
-        // avoids borrowing mutable field and immutable layout through one visitor.
-        let mut steps = Vec::new();
-        steps
-            .try_reserve_exact(self.model.raw.len())
-            .map_err(|_| Error::Limit("coupled step cache allocation failed"))?;
+        self.scratch_steps.clear();
         for index in 0..self.model.raw.len() {
-            steps.push(self.step(index, choices, change)?);
+            self.scratch_steps.push(self.step(index, change));
         }
         let f = change.first.0;
-        let g = change.second.map_or(0, |p| p.0);
-        for (index, (a, b)) in steps.into_iter().enumerate() {
-            if a == 0 && b == 0 {
-                continue;
+        let basis_f = &BASIS[f];
+        if let Some((g, _)) = change.second {
+            let basis_g = &BASIS[g];
+            for (index, &(a, b)) in self.scratch_steps.iter().enumerate() {
+                if a == 0 && b == 0 {
+                    continue;
+                }
+                self.cur_dequant[index][f] += a as i32;
+                self.cur_dequant[index][g] += b as i32;
+                let field = &mut self.block_field[index];
+                for t in 0..64 {
+                    field[t] += a * i64::from(basis_f[t]) + b * i64::from(basis_g[t]);
+                }
             }
-            let (bx, by) = (index % self.cols, index / self.cols);
-            for (t, (&fb, &gb)) in BASIS[f].iter().zip(&BASIS[g]).enumerate() {
-                let (x, y) = (bx * 8 + t % 8, by * 8 + t / 8);
-                if x < self.width && y < self.height {
-                    self.field[y * self.width + x] += a * i64::from(fb) + b * i64::from(gb);
+        } else {
+            for (index, &(a, _)) in self.scratch_steps.iter().enumerate() {
+                if a == 0 {
+                    continue;
+                }
+                self.cur_dequant[index][f] += a as i32;
+                let field = &mut self.block_field[index];
+                for t in 0..64 {
+                    field[t] += a * i64::from(basis_f[t]);
                 }
             }
         }
         self.pixel += pixel;
         self.tile += tile;
-        Ok(true)
+        true
     }
 }
 pub fn solve(
@@ -351,7 +506,7 @@ pub fn solve(
     let mut state = State::new(model, frame, analysis, current)?;
     let (mut solution, info) = search(&model.curves, paired, |choices, change| {
         state.try_move(choices, change)
-    })?;
+    });
     // Expose the complete joint-model deltas, not the linear shortlist estimates.
     solution.total.pixel = state.pixel;
     solution.total.tile = state.tile;

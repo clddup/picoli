@@ -253,12 +253,18 @@ pub(crate) struct Mapper<'a> {
     palette: &'a [[u8; 3]],
     values: Vec<[i32; 3]>,
     masks: Vec<[u64; 4]>,
+    cell_cands: Vec<[i16; 4]>,
+    cell_idxs: Vec<u8>,
+    cell_ranges: Vec<(u32, u32)>,
     // For non-exact mode (`cell_two_nearest`), each cell has at most two
     // candidates; storing them directly avoids 256-bit mask loops.
     two_nearest: Vec<[u8; 2]>,
-    // Direct-mapped, bounded cache of exact RGB nearest colors. Transparent
-    // inputs keep the original all-candidate path to preserve alpha-rounding ties.
-    nearest_cache: Vec<(u32, u8)>,
+    // Direct-mapped, bounded cache of exact RGB nearest colors and distance (`u64`:
+    // `(rgb24 << 40) | (1 << 39) | (dist << 8) | idx`; 0 means empty).
+    // Transparent inputs keep the original all-candidate path to preserve alpha ties.
+    nearest_cache: Vec<u64>,
+    scratch_err: Vec<u32>,
+    scratch_res: Vec<i32>,
     bounded_neighbors: bool,
     captured_tiles: Vec<(u64, u64)>,
     neighbor_ceiling: [u64; 9],
@@ -326,6 +332,13 @@ impl<'a> Mapper<'a> {
         } else {
             Vec::new()
         };
+        let mut cell_cands = Vec::new();
+        let mut cell_idxs = Vec::new();
+        let mut cell_ranges = if exact {
+            vec![(0u32, 0u32); 32768]
+        } else {
+            Vec::new()
+        };
         let mut two_nearest = if exact {
             Vec::new()
         } else {
@@ -374,11 +387,16 @@ impl<'a> Mapper<'a> {
                     bounds[i] = (near, far);
                     upper = upper.min(far);
                 }
+                let start = cell_cands.len() as u32;
                 for (i, &(lower, _)) in bounds[..values.len()].iter().enumerate() {
                     if lower <= upper {
                         masks[k][i / 64] |= 1 << (i % 64);
+                        let [y, co, cg] = values[i];
+                        cell_cands.push([(2 * y) as i16, co as i16, cg as i16, 0]);
+                        cell_idxs.push(i as u8);
                     }
                 }
+                cell_ranges[k] = (start, cell_cands.len() as u32);
             } else {
                 let representative = color(low.map(|c| (c + 4) as u8));
                 let mut best = [(u64::MAX, 0usize); 2];
@@ -398,28 +416,62 @@ impl<'a> Mapper<'a> {
             palette,
             values,
             masks,
+            cell_cands,
+            cell_idxs,
+            cell_ranges,
             two_nearest,
-            nearest_cache: if reuse {
-                vec![(u32::MAX, 0); 65536]
-            } else {
-                Vec::new()
-            },
+            nearest_cache: if reuse { vec![0u64; 65536] } else { Vec::new() },
+            scratch_err: Vec::new(),
+            scratch_res: Vec::new(),
             bounded_neighbors: false,
             captured_tiles: Vec::new(),
             neighbor_ceiling: std::array::from_fn(|i| 256 / i.max(1) as u64),
         }
     }
 
+    #[inline]
+    fn nearest_with_dist(&mut self, rgb: [u8; 3], value: [i32; 3], k: usize) -> (u8, u64) {
+        let rgb_key = u32::from(rgb[0]) << 16 | u32::from(rgb[1]) << 8 | u32::from(rgb[2]);
+        let tag = (u64::from(rgb_key) << 1) | 1;
+        let slot = (rgb_key.wrapping_mul(0x9e3779b1) >> 16) as usize;
+        let entry = self.nearest_cache[slot];
+        if (entry >> 39) == tag {
+            return ((entry & 0xff) as u8, (entry >> 8) & 0x00ff_ffff);
+        }
+        let (nearest, dist) = self.nearest_uncached_cell(value, k);
+        self.nearest_cache[slot] = (tag << 39) | (dist << 8) | u64::from(nearest);
+        (nearest, dist)
+    }
+
     fn nearest(&mut self, rgb: [u8; 3], value: [i32; 3], mask: [u64; 4]) -> u8 {
-        let key = u32::from(rgb[0]) << 16 | u32::from(rgb[1]) << 8 | u32::from(rgb[2]);
-        let slot = (key.wrapping_mul(0x9e3779b1) >> 16) as usize;
-        let cached = self.nearest_cache[slot];
-        if cached.0 == key {
-            return cached.1;
+        let rgb_key = u32::from(rgb[0]) << 16 | u32::from(rgb[1]) << 8 | u32::from(rgb[2]);
+        let tag = (u64::from(rgb_key) << 1) | 1;
+        let slot = (rgb_key.wrapping_mul(0x9e3779b1) >> 16) as usize;
+        let entry = self.nearest_cache[slot];
+        if (entry >> 39) == tag {
+            return (entry & 0xff) as u8;
         }
         let nearest = self.nearest_uncached(value, mask);
-        self.nearest_cache[slot] = (key, nearest);
+        let dist = distance(self.values[usize::from(nearest)], value);
+        self.nearest_cache[slot] = (tag << 39) | (dist << 8) | u64::from(nearest);
         nearest
+    }
+
+    fn nearest_uncached_cell(&self, value: [i32; 3], k: usize) -> (u8, u64) {
+        let (start, end) = self.cell_ranges[k];
+        if start < end {
+            let range = start as usize..end as usize;
+            return nearest_uncached_cands(
+                value,
+                &self.cell_cands[range.clone()],
+                &self.cell_idxs[range],
+            );
+        }
+        let mut best = (u64::MAX, 0u8);
+        for (index, &v) in self.values.iter().enumerate() {
+            best = best.min((distance(v, value), index as u8));
+        }
+        (best.1, best.0)
     }
 
     fn nearest_uncached(&self, value: [i32; 3], mask: [u64; 4]) -> u8 {
@@ -501,6 +553,7 @@ impl<'a> Mapper<'a> {
         Some((indices, rgb.expect("rgb requested"), scorer.finish()))
     }
 
+    #[cfg(test)]
     pub(crate) fn map_scored_indices(
         &mut self,
         reference: &Reference,
@@ -509,108 +562,433 @@ impl<'a> Mapper<'a> {
         nearest_indices: Option<&[u8]>,
         context: &crate::analysis::opaque::OpaqueContext<'_>,
     ) -> Option<(Vec<u8>, crate::analysis::Score)> {
-        debug_assert!(reference.alpha.is_none());
-        self.captured_tiles.clear();
-        let mut scorer = context.start();
-        if nearest_indices.is_some() || self.two_nearest.is_empty() {
-            // The exact opaque winner among (mask_i U {left, up}) can only be
-            // nearest[i], left, or up. Find nearest on demand when there is no
-            // reusable zero-coherence map; don't rebuild a merged bitmask per pixel.
-            let width = reference.pixels.width() as usize;
-            let height = reference.pixels.height() as usize;
-            let len = analysis.colors.len();
-            let mut indices = Vec::with_capacity((width * 16).min(len));
-            let coh = u64::from(coherence);
-            let weights = &analysis.weights;
-            let mut i = 0usize;
-            for y in 0..height {
-                let has_up = y > 0;
-                for x in 0..width {
-                    let has_left = x > 0;
-                    let n = if let Some(nearest) = nearest_indices {
-                        nearest[i]
-                    } else {
-                        let rgb = reference.pixels.as_raw();
-                        let pixel = [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]];
-                        let mask = self.masks[key(pixel)];
-                        let value = analysis.colors.at(i);
-                        if self.nearest_cache.is_empty() {
-                            self.nearest_uncached(value, mask)
+        let cached = nearest_indices.map(|indices| (indices, &[][..]));
+        let (indices, _, score) =
+            self.map_scored_indices_cached(reference, analysis, coherence, cached, false, context)?;
+        Some((indices, score))
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn pick_coherent_pixel<const HAS_LEFT: bool, const HAS_UP: bool>(
+        n: u8,
+        left: u8,
+        up: u8,
+        nearest_error: u64,
+        w: u64,
+        orig: [i32; 3],
+        allowed: u64,
+        coh: u64,
+        values: &[[i32; 3]],
+    ) -> (u8, u64, i32) {
+        if (!HAS_LEFT || n == left) && (!HAS_UP || n == up) {
+            return (n, nearest_error * w, orig[0] - values[usize::from(n)][0]);
+        }
+        let t_n = u64::from(HAS_LEFT && n != left) + u64::from(HAS_UP && n != up);
+        let e_n = nearest_error * w;
+        let mut best = (e_n + coh * t_n, n, e_n);
+        if HAS_LEFT && left != n {
+            let d_l = distance(values[usize::from(left)], orig);
+            if d_l <= allowed {
+                let t_l = u64::from(HAS_UP && left != up);
+                let e_l = d_l * w;
+                if (e_l + coh * t_l, left) < (best.0, best.1) {
+                    best = (e_l + coh * t_l, left, e_l);
+                }
+            }
+        }
+        if HAS_UP && up != n && (!HAS_LEFT || up != left) {
+            let d_u = distance(values[usize::from(up)], orig);
+            if d_u <= allowed {
+                let t_u = u64::from(HAS_LEFT);
+                let e_u = d_u * w;
+                if (e_u + coh * t_u, up) < (best.0, best.1) {
+                    best = (e_u + coh * t_u, up, e_u);
+                }
+            }
+        }
+        (best.1, best.2, orig[0] - values[usize::from(best.1)][0])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_zero_coherence_rows<const USE_CACHE: bool, const SAVE_DISTS: bool>(
+        &mut self,
+        width: usize,
+        height: usize,
+        raw: &[u8],
+        all_ref: &[[i16; 3]],
+        weights: &[u8],
+        indices: &mut Vec<u8>,
+        zero_dists: &mut Vec<u32>,
+        scorer: &mut crate::analysis::opaque::OpaqueScorer<'_>,
+    ) -> bool {
+        for y in 0..height {
+            let row_start = y * width;
+            indices.resize(row_start + width, 0);
+            if SAVE_DISTS {
+                zero_dists.resize(row_start + width, 0);
+            }
+            let cur_idx = &mut indices[row_start..row_start + width];
+            let w_row = &weights[row_start..row_start + width];
+            let ref_row = &all_ref[row_start..row_start + width];
+            let raw_row = &raw[row_start * 3..(row_start + width) * 3];
+            for x in 0..width {
+                let px = x * 3;
+                let pixel = [raw_row[px], raw_row[px + 1], raw_row[px + 2]];
+                let k = key(pixel);
+                let value = ref_row[x].map(i32::from);
+                let (n, dist) = if USE_CACHE {
+                    self.nearest_with_dist(pixel, value, k)
+                } else {
+                    self.nearest_uncached_cell(value, k)
+                };
+                cur_idx[x] = n;
+                if SAVE_DISTS {
+                    zero_dists[row_start + x] = dist as u32;
+                }
+                self.scratch_err[x] = (dist * u64::from(w_row[x])) as u32;
+                self.scratch_res[x] = value[0] - self.values[usize::from(n)][0];
+            }
+            if !scorer.push_precomputed_row(&self.scratch_err, &self.scratch_res) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_cached_coherence_rows<const HAS_DISTS: bool>(
+        &mut self,
+        width: usize,
+        height: usize,
+        coh: u64,
+        nearest: &[u8],
+        cached_dists: &[u32],
+        all_ref: &[[i16; 3]],
+        weights: &[u8],
+        indices: &mut Vec<u8>,
+        scorer: &mut crate::analysis::opaque::OpaqueScorer<'_>,
+    ) -> bool {
+        let values = &self.values;
+        let bounded = self.bounded_neighbors;
+        let ceil = &self.neighbor_ceiling;
+        for y in 0..height {
+            let row_start = y * width;
+            indices.resize(row_start + width, 0);
+            let (prev_all, cur_idx) = indices.split_at_mut(row_start);
+            let n_row = &nearest[row_start..row_start + width];
+            let w_row = &weights[row_start..row_start + width];
+            let ref_row = &all_ref[row_start..row_start + width];
+            let err_row = &mut self.scratch_err[..width];
+            let res_row = &mut self.scratch_res[..width];
+            let d_row = if HAS_DISTS {
+                &cached_dists[row_start..row_start + width]
+            } else {
+                &[]
+            };
+            if width > 0 {
+                let dist0 = if HAS_DISTS {
+                    u64::from(d_row[0])
+                } else {
+                    distance(values[usize::from(n_row[0])], ref_row[0].map(i32::from))
+                };
+                let n0 = n_row[0];
+                let w0_u8 = w_row[0];
+                let w0 = u64::from(w0_u8);
+                let orig0 = ref_row[0].map(i32::from);
+                let allowed0 = if bounded {
+                    dist0.max(ceil[usize::from(w0_u8)])
+                } else {
+                    u64::MAX
+                };
+                let mut left = if y > 0 {
+                    let up0 = prev_all[row_start - width];
+                    let (c, e, r) = Self::pick_coherent_pixel::<false, true>(
+                        n0, n0, up0, dist0, w0, orig0, allowed0, coh, values,
+                    );
+                    cur_idx[0] = c;
+                    err_row[0] = e as u32;
+                    res_row[0] = r;
+                    c
+                } else {
+                    cur_idx[0] = n0;
+                    err_row[0] = (dist0 * w0) as u32;
+                    res_row[0] = orig0[0] - values[usize::from(n0)][0];
+                    n0
+                };
+                if y > 0 {
+                    let prev_row = &prev_all[row_start - width..row_start];
+                    for x in 1..width {
+                        let n = n_row[x];
+                        let up = prev_row[x];
+                        let w_u8 = w_row[x];
+                        let w = u64::from(w_u8);
+                        let orig = ref_row[x].map(i32::from);
+                        let dist = if HAS_DISTS {
+                            u64::from(d_row[x])
                         } else {
-                            self.nearest(pixel, value, mask)
-                        }
-                    };
-                    let values = &self.values;
-                    let left = if has_left { indices[i - 1] } else { n };
-                    let up = if has_up { indices[i - width] } else { n };
-                    let chosen = if n == left && n == up {
-                        n
-                    } else {
-                        let w = u64::from(weights[i]);
-                        let orig = analysis.colors.at(i);
-                        let t_n = u64::from(has_left && n != left) + u64::from(has_up && n != up);
-                        let nearest_error = distance(values[usize::from(n)], orig);
-                        let allowed = if self.bounded_neighbors {
-                            nearest_error.max(self.neighbor_ceiling[usize::from(weights[i])])
+                            distance(values[usize::from(n)], orig)
+                        };
+                        let (c, e, r) = if n == left && n == up {
+                            (n, dist * w, orig[0] - values[usize::from(n)][0])
+                        } else {
+                            let allowed = if bounded {
+                                dist.max(ceil[usize::from(w_u8)])
+                            } else {
+                                u64::MAX
+                            };
+                            Self::pick_coherent_pixel::<true, true>(
+                                n, left, up, dist, w, orig, allowed, coh, values,
+                            )
+                        };
+                        left = c;
+                        cur_idx[x] = c;
+                        err_row[x] = e as u32;
+                        res_row[x] = r;
+                    }
+                } else {
+                    for x in 1..width {
+                        let n = n_row[x];
+                        let w_u8 = w_row[x];
+                        let w = u64::from(w_u8);
+                        let orig = ref_row[x].map(i32::from);
+                        let dist = if HAS_DISTS {
+                            u64::from(d_row[x])
+                        } else {
+                            distance(values[usize::from(n)], orig)
+                        };
+                        let allowed = if bounded {
+                            dist.max(ceil[usize::from(w_u8)])
                         } else {
                             u64::MAX
                         };
-                        let mut best = (nearest_error * w + coh * t_n, n);
-                        if has_left
-                            && left != n
-                            && distance(values[usize::from(left)], orig) <= allowed
-                        {
-                            let t_l = u64::from(has_up && left != up);
-                            best = best.min((
-                                distance(values[usize::from(left)], orig) * w + coh * t_l,
-                                left,
-                            ));
-                        }
-                        if has_up
-                            && up != n
-                            && (!has_left || up != left)
-                            && distance(values[usize::from(up)], orig) <= allowed
-                        {
-                            let t_u = u64::from(has_left);
-                            best = best
-                                .min((distance(values[usize::from(up)], orig) * w + coh * t_u, up));
-                        }
+                        let (c, e, r) = Self::pick_coherent_pixel::<true, false>(
+                            n, left, n, dist, w, orig, allowed, coh, values,
+                        );
+                        left = c;
+                        cur_idx[x] = c;
+                        err_row[x] = e as u32;
+                        res_row[x] = r;
+                    }
+                }
+            }
+            if !scorer.push_precomputed_row(&self.scratch_err, &self.scratch_res) {
+                return false;
+            }
+        }
+        true
+    }
 
-                        best.1
-                    };
-                    indices.push(chosen);
-                    if !scorer.push(i, values[usize::from(chosen)]) {
+    pub(crate) fn map_scored_indices_cached(
+        &mut self,
+        reference: &Reference,
+        analysis: &Analysis,
+        coherence: u32,
+        nearest_cached: Option<(&[u8], &[u32])>,
+        save_zero_dists: bool,
+        context: &crate::analysis::opaque::OpaqueContext<'_>,
+    ) -> Option<(Vec<u8>, Option<Vec<u32>>, crate::analysis::Score)> {
+        debug_assert!(reference.alpha.is_none());
+        self.captured_tiles.clear();
+        let width = reference.pixels.width() as usize;
+        let height = reference.pixels.height() as usize;
+        let len = analysis.colors.len();
+        self.scratch_err.resize(width, 0);
+        self.scratch_res.resize(width, 0);
+        let mut scorer = context.start();
+        let mut zero_dists = if save_zero_dists {
+            Vec::with_capacity((width * 16).min(len))
+        } else {
+            Vec::new()
+        };
+        if nearest_cached.is_some() || self.two_nearest.is_empty() {
+            // The exact opaque winner among (mask_i U {left, up}) can only be
+            // nearest[i], left, or up. Find nearest on demand when there is no
+            // reusable zero-coherence map; don't rebuild a merged bitmask per pixel.
+            let mut indices = Vec::with_capacity((width * 16).min(len));
+            let coh = u64::from(coherence);
+            let weights = &analysis.weights;
+            let raw = reference.pixels.as_raw();
+            let all_ref = analysis.colors.slice();
+
+            if coh == 0 && nearest_cached.is_none() {
+                let ok = match (!self.nearest_cache.is_empty(), save_zero_dists) {
+                    (true, true) => self.map_zero_coherence_rows::<true, true>(
+                        width,
+                        height,
+                        raw,
+                        all_ref,
+                        weights,
+                        &mut indices,
+                        &mut zero_dists,
+                        &mut scorer,
+                    ),
+                    (true, false) => self.map_zero_coherence_rows::<true, false>(
+                        width,
+                        height,
+                        raw,
+                        all_ref,
+                        weights,
+                        &mut indices,
+                        &mut zero_dists,
+                        &mut scorer,
+                    ),
+                    (false, true) => self.map_zero_coherence_rows::<false, true>(
+                        width,
+                        height,
+                        raw,
+                        all_ref,
+                        weights,
+                        &mut indices,
+                        &mut zero_dists,
+                        &mut scorer,
+                    ),
+                    (false, false) => self.map_zero_coherence_rows::<false, false>(
+                        width,
+                        height,
+                        raw,
+                        all_ref,
+                        weights,
+                        &mut indices,
+                        &mut zero_dists,
+                        &mut scorer,
+                    ),
+                };
+                if !ok {
+                    return None;
+                }
+            } else if let Some((nearest, cached_dists)) = nearest_cached {
+                let ok = if cached_dists.len() >= len {
+                    self.map_cached_coherence_rows::<true>(
+                        width,
+                        height,
+                        coh,
+                        nearest,
+                        cached_dists,
+                        all_ref,
+                        weights,
+                        &mut indices,
+                        &mut scorer,
+                    )
+                } else {
+                    self.map_cached_coherence_rows::<false>(
+                        width,
+                        height,
+                        coh,
+                        nearest,
+                        cached_dists,
+                        all_ref,
+                        weights,
+                        &mut indices,
+                        &mut scorer,
+                    )
+                };
+                if !ok {
+                    return None;
+                }
+            } else {
+                let use_cache = !self.nearest_cache.is_empty();
+                let bounded = self.bounded_neighbors;
+                for y in 0..height {
+                    let row_start = y * width;
+                    indices.resize(row_start + width, 0);
+                    let has_up = y > 0;
+                    for x in 0..width {
+                        let i = row_start + x;
+                        let has_left = x > 0;
+                        let px = i * 3;
+                        let pixel = [raw[px], raw[px + 1], raw[px + 2]];
+                        let k = key(pixel);
+                        let orig = all_ref[i].map(i32::from);
+                        let (n, nearest_error) = if use_cache {
+                            self.nearest_with_dist(pixel, orig, k)
+                        } else {
+                            self.nearest_uncached_cell(orig, k)
+                        };
+                        let w_u8 = weights[i];
+                        let w = u64::from(w_u8);
+                        let left = if has_left { indices[i - 1] } else { n };
+                        let up = if has_up { indices[i - width] } else { n };
+                        let allowed = if bounded {
+                            nearest_error.max(self.neighbor_ceiling[usize::from(w_u8)])
+                        } else {
+                            u64::MAX
+                        };
+                        let (c, e, r) = match (has_left, has_up) {
+                            (true, true) => Self::pick_coherent_pixel::<true, true>(
+                                n,
+                                left,
+                                up,
+                                nearest_error,
+                                w,
+                                orig,
+                                allowed,
+                                coh,
+                                &self.values,
+                            ),
+                            (true, false) => Self::pick_coherent_pixel::<true, false>(
+                                n,
+                                left,
+                                up,
+                                nearest_error,
+                                w,
+                                orig,
+                                allowed,
+                                coh,
+                                &self.values,
+                            ),
+                            (false, true) => Self::pick_coherent_pixel::<false, true>(
+                                n,
+                                left,
+                                up,
+                                nearest_error,
+                                w,
+                                orig,
+                                allowed,
+                                coh,
+                                &self.values,
+                            ),
+                            (false, false) => (
+                                n,
+                                nearest_error * w,
+                                orig[0] - self.values[usize::from(n)][0],
+                            ),
+                        };
+                        indices[i] = c;
+                        self.scratch_err[x] = e as u32;
+                        self.scratch_res[x] = r;
+                    }
+                    if !scorer.push_precomputed_row(&self.scratch_err, &self.scratch_res) {
                         return None;
                     }
-                    i += 1;
                 }
             }
             let (score, tiles) = scorer.finish_with_tiles();
             self.captured_tiles = tiles;
-            return Some((indices, score));
+            return Some((indices, save_zero_dists.then_some(zero_dists), score));
         }
         if !self.two_nearest.is_empty() {
             // Fast 4-candidate path for opaque non-exact mode (`cell_two_nearest`):
             // exact candidate set is `{c0, c1} U {left, up}`, matching bitmask order.
-            let width = reference.pixels.width() as usize;
-            let height = reference.pixels.height() as usize;
-            let len = analysis.colors.len();
             let mut indices = Vec::with_capacity((width * 16).min(len));
             let coh = u64::from(coherence);
             let values = &self.values;
             let weights = &analysis.weights;
             let raw = reference.pixels.as_raw();
-            let mut i = 0usize;
+            let all_ref = analysis.colors.slice();
             for y in 0..height {
+                let row_start = y * width;
+                indices.resize(row_start + width, 0);
                 let has_up = y > 0;
                 for x in 0..width {
+                    let i = row_start + x;
                     let has_left = x > 0;
                     let px = i * 3;
                     let [c0, c1] = self.two_nearest[key([raw[px], raw[px + 1], raw[px + 2]])];
                     let left = if has_left { indices[i - 1] } else { c0 };
                     let up = if has_up { indices[i - width] } else { c0 };
                     let w = u64::from(weights[i]);
-                    let orig = analysis.colors.at(i);
+                    let orig = all_ref[i].map(i32::from);
                     let t0 = u64::from(has_left && c0 != left) + u64::from(has_up && c0 != up);
                     let e0 = distance(values[usize::from(c0)], orig) * w;
                     let mut best = (e0 + coh * t0, c0, e0);
@@ -636,17 +1014,17 @@ impl<'a> Mapper<'a> {
                         }
                     }
                     let chosen = best.1;
-                    indices.push(chosen);
-                    if !scorer.push_precomputed(w, best.2, orig[0] - values[usize::from(chosen)][0])
-                    {
-                        return None;
-                    }
-                    i += 1;
+                    indices[i] = chosen;
+                    self.scratch_err[x] = best.2 as u32;
+                    self.scratch_res[x] = orig[0] - values[usize::from(chosen)][0];
+                }
+                if !scorer.push_precomputed_row(&self.scratch_err, &self.scratch_res) {
+                    return None;
                 }
             }
             let (score, tiles) = scorer.finish_with_tiles();
             self.captured_tiles = tiles;
-            return Some((indices, score));
+            return Some((indices, None, score));
         }
         let (indices, _) = self.map_impl(
             reference,
@@ -659,7 +1037,7 @@ impl<'a> Mapper<'a> {
         )?;
         let (score, tiles) = scorer.finish_with_tiles();
         self.captured_tiles = tiles;
-        Some((indices, score))
+        Some((indices, None, score))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1185,6 +1563,32 @@ fn encode_with_filter(
     Ok(bytes)
 }
 
+fn best_filtered_libdeflate(
+    data: &[u8],
+    layout: PngLayout<'_>,
+    selected: [bool; 5],
+    level: u8,
+) -> Result<(Vec<u8>, &'static str), Error> {
+    let encode_layout = crate::png_encode::PngLayout {
+        width: layout.width,
+        height: layout.height,
+        depth: layout.depth,
+        color_type: layout.color_type,
+        indexed: layout.indexed,
+    };
+    let mut best: Option<(Vec<u8>, &'static str)> = None;
+    for (index, &(filter, name)) in FILTERS.iter().enumerate() {
+        if !selected[index] {
+            continue;
+        }
+        let bytes = crate::png_encode::encode_with_filter(data, encode_layout, filter, level)?;
+        if best.as_ref().is_none_or(|b| bytes.len() < b.0.len()) {
+            best = Some((bytes, name));
+        }
+    }
+    best.ok_or(Error::Encoding("no PNG filter candidates".into()))
+}
+
 fn best_filtered(
     data: &[u8],
     layout: PngLayout<'_>,
@@ -1270,8 +1674,8 @@ fn encode_data_with(
     if fast {
         return best_filtered(data, layout, selected, 1);
     }
-    // Final candidate packing uses libdeflate, so intermediate candidate encoding
-    // only needs a fast filter-accurate deflate level.
+    // Rank candidate filters with `png::Encoder` above so filter ranking is
+    // unchanged, then encode the chosen 1-2 filters once with libdeflate.
     let level = if data.len() >= 256 * 1024 { 4 } else { 6 };
     if !use_preview && data.len() >= 128 * 1024 {
         let mut ranked = Vec::with_capacity(FILTERS.len());
@@ -1285,7 +1689,7 @@ fn encode_data_with(
             selected[index] = rank == 0 || (rank == 1 && bytes <= ranked[0].0 + ranked[0].0 / 50);
         }
     }
-    best_filtered(data, layout, selected, level)
+    best_filtered_libdeflate(data, layout, selected, level)
 }
 
 #[cfg(test)]
@@ -1329,7 +1733,7 @@ mod mapping_tests {
         let analysis = Analysis::new(&reference.pixels).unwrap();
         for palette in [colors, [colors[1], colors[0]]] {
             let mut mapper = Mapper::new(&reference, &palette, true);
-            mapper.nearest_cache = vec![(u32::MAX, 0); 65536];
+            mapper.nearest_cache = vec![0u64; 65536];
             for _ in 0..2 {
                 let (_, mapped) = mapper.map(&reference, &analysis, 0);
                 assert_eq!(mapped, reference.pixels);
@@ -1369,7 +1773,7 @@ mod mapping_tests {
             let mut mapper = Mapper::new(&reference, &palette, true);
             mapper.nearest_cache.clear();
             let mut cached_mapper = Mapper::new(&reference, &palette, true);
-            cached_mapper.nearest_cache = vec![(u32::MAX, 0); 65536];
+            cached_mapper.nearest_cache = vec![0u64; 65536];
             for coherence in [0u32, 64, 8192] {
                 let (indices, _) = mapper.map(&reference, &analysis, coherence);
                 let mut expected: Vec<u8> = Vec::new();
@@ -1457,7 +1861,7 @@ mod mapping_tests {
                 for cached in [false, true] {
                     let mut mapper = Mapper::new(&reference, &palette, true);
                     mapper.nearest_cache = if cached {
-                        vec![(u32::MAX, 0); 65536]
+                        vec![0u64; 65536]
                     } else {
                         Vec::new()
                     };
@@ -1542,7 +1946,7 @@ mod mapping_tests {
                 for cached in [false, true] {
                     let mut direct = Mapper::new(&reference, &palette, true);
                     direct.nearest_cache = if cached {
-                        vec![(u32::MAX, 0); 65536]
+                        vec![0u64; 65536]
                     } else {
                         Vec::new()
                     };
@@ -2047,6 +2451,61 @@ mod light_detail_tests {
     }
 }
 
+#[inline]
+fn nearest_uncached_cands(value: [i32; 3], cands: &[[i16; 4]], idxs: &[u8]) -> (u8, u64) {
+    debug_assert_eq!(cands.len(), idxs.len());
+    let mut best_key = u32::MAX;
+    let mut j = 0usize;
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if cands.len() >= 4 {
+        use core::arch::wasm32::*;
+        unsafe {
+            let vy2 = (value[0] * 2) as i16;
+            let vco = value[1] as i16;
+            let vcg = value[2] as i16;
+            let q = i16x8(vy2, vco, vcg, 0, vy2, vco, vcg, 0);
+            let mut best4 = i32x4_splat(i32::MAX);
+            let chunks = cands.len() / 4;
+            let cand_ptr = cands.as_ptr().cast::<v128>();
+            while j < chunks {
+                let c01 = v128_load(cand_ptr.add(j * 2));
+                let c23 = v128_load(cand_ptr.add(j * 2 + 1));
+                let d01 = i16x8_sub(c01, q);
+                let d23 = i16x8_sub(c23, q);
+                let sq01 = i32x4_dot_i16x8(d01, d01);
+                let sq23 = i32x4_dot_i16x8(d23, d23);
+                let dist01 = i32x4_add(sq01, i32x4_shuffle::<1, 0, 3, 2>(sq01, sq01));
+                let dist23 = i32x4_add(sq23, i32x4_shuffle::<1, 0, 3, 2>(sq23, sq23));
+                let dists = i32x4_shuffle::<0, 2, 4, 6>(dist01, dist23);
+                let idx4 = u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(v128_load32_zero(
+                    idxs.as_ptr().add(j * 4).cast(),
+                )));
+                let keys = v128_or(i32x4_shl(dists, 8), idx4);
+                best4 = i32x4_min(best4, keys);
+                j += 1;
+            }
+            let m2 = i32x4_min(best4, i32x4_shuffle::<2, 3, 0, 1>(best4, best4));
+            let m1 = i32x4_min(m2, i32x4_shuffle::<1, 0, 3, 2>(m2, m2));
+            best_key = i32x4_extract_lane::<0>(m1) as u32;
+            j *= 4;
+        }
+    }
+
+    let (vy2, vco, vcg) = (2 * value[0], value[1], value[2]);
+    while j < cands.len() {
+        let [cy2, cco, ccg, _] = cands[j];
+        let dy = vy2 - i32::from(cy2);
+        let dco = vco - i32::from(cco);
+        let dcg = vcg - i32::from(ccg);
+        let dist = (dy * dy + dco * dco + dcg * dcg) as u32;
+        let packed = (dist << 8) | u32::from(idxs[j]);
+        best_key = best_key.min(packed);
+        j += 1;
+    }
+    ((best_key & 0xff) as u8, u64::from(best_key >> 8))
+}
+
 pub(crate) fn encode_fixed_indexed(
     indices: &[u8],
     palette: &[[u8; 3]],
@@ -2068,6 +2527,30 @@ pub(crate) fn encode_fixed_indexed(
         .ok_or(Error::Argument("unknown preview filter"))?
         .0;
     Ok((encode_with_filter(indices, layout, kind, 0)?, filter))
+}
+
+pub(crate) fn encode_fixed_indexed_libdeflate(
+    indices: &[u8],
+    palette: &[[u8; 3]],
+    width: u32,
+    height: u32,
+    filter: &'static str,
+    level: u8,
+) -> Result<(Vec<u8>, usize), Error> {
+    let colors: Vec<u8> = palette.iter().flatten().copied().collect();
+    let layout = crate::png_encode::PngLayout {
+        width,
+        height,
+        depth: png::BitDepth::Eight,
+        color_type: png::ColorType::Indexed,
+        indexed: Some((&colors, &[])),
+    };
+    let kind = FILTERS
+        .iter()
+        .find(|entry| entry.1 == filter)
+        .ok_or(Error::Argument("unknown preview filter"))?
+        .0;
+    crate::png_encode::encode_with_filter_stats(indices, layout, kind, level)
 }
 
 /// Price only a bounded set of rows with the actual large-PNG backend.
@@ -2097,13 +2580,13 @@ pub(crate) fn final_indexed_preview_price(
         sample.extend_from_slice(&indices[start * w..(start + rows) * w]);
     }
     let sample_height = strips * rows;
-    let (stored, _) = encode_fixed_indexed(&sample, colors, width, sample_height as u32, "none")?;
-    let Some(packed) = crate::png_deflate::candidate_with_level(&stored, budget, 10)? else {
+    if sample.len().saturating_add(sample_height) as u64 > budget / 4 {
         return Ok(usize::MAX);
-    };
-    let overhead = packed.data.len().saturating_sub(packed.zlib_bytes);
-    Ok(packed
-        .zlib_bytes
+    }
+    let (data, zlib_bytes) =
+        encode_fixed_indexed_libdeflate(&sample, colors, width, sample_height as u32, "none", 6)?;
+    let overhead = data.len().saturating_sub(zlib_bytes);
+    Ok(zlib_bytes
         .saturating_mul(h)
         .div_ceil(sample_height)
         .saturating_add(overhead))

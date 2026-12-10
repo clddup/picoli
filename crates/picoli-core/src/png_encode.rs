@@ -255,6 +255,15 @@ pub(crate) fn encode_with_filter(
     filter: png::Filter,
     level: u8,
 ) -> Result<Vec<u8>, Error> {
+    Ok(encode_with_filter_stats(data, layout, filter, level)?.0)
+}
+
+pub(crate) fn encode_with_filter_stats(
+    data: &[u8],
+    layout: PngLayout<'_>,
+    filter: png::Filter,
+    level: u8,
+) -> Result<(Vec<u8>, usize), Error> {
     if layout.width == 0 || layout.height == 0 {
         return Err(Error::Argument("PNG dimensions must be positive"));
     }
@@ -369,7 +378,7 @@ pub(crate) fn encode_with_filter(
     }
     write_chunk(&mut out, b"IDAT", &compressed);
     write_chunk(&mut out, b"IEND", &[]);
-    Ok(out)
+    Ok((out, compressed_len))
 }
 
 #[cfg(test)]

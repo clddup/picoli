@@ -49,56 +49,56 @@ pub(crate) fn ac_events<E>(
     mut emit: impl FnMut(AcEvent) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut eob_run = 0u16;
+    let interval = usize::from(restart_interval);
+    let mut next_restart = interval;
     for (block_index, block) in blocks.iter().enumerate() {
-        if restart_interval != 0
-            && block_index > 0
-            && block_index % usize::from(restart_interval) == 0
-        {
+        if interval != 0 && block_index == next_restart {
             flush(&mut eob_run, &mut emit)?;
-            let restart = ((block_index / usize::from(restart_interval) - 1) % 8) as u8;
+            let restart = ((block_index / interval - 1) % 8) as u8;
             emit(AcEvent::Restart(restart))?;
+            next_restart += interval;
         }
-        if let Some(last) = block.data[start..end].iter().rposition(|&v| v != 0) {
-            // EOBRUN covers only trailing zeros and subsequent all-zero blocks.
-            // A new nonzero coefficient must first consume the pending run.
-            flush(&mut eob_run, &mut emit)?;
-            let mut zeros = 0u8;
-            for &value in &block.data[start..=start + last] {
-                if value == 0 {
-                    zeros += 1;
-                    continue;
-                }
-                while zeros >= 16 {
-                    emit(AcEvent::Symbol {
-                        symbol: 0xf0,
-                        value: 0,
-                        bits: 0,
-                    })?;
-                    zeros -= 16;
-                }
-                let bits = (16 - value.unsigned_abs().leading_zeros()) as u8;
-                let magnitude = if value < 0 {
-                    i32::from(value) - 1
-                } else {
-                    i32::from(value)
-                };
-                let encoded = (magnitude as u32 & ((1u32 << bits) - 1)) as u16;
+        let mut had_nonzero = false;
+        let mut zeros = 0u8;
+        for &value in &block.data[start..end] {
+            if value == 0 {
+                zeros += 1;
+                continue;
+            }
+            if !had_nonzero {
+                // EOBRUN covers only trailing zeros and subsequent all-zero blocks.
+                // A new nonzero coefficient must first consume the pending run.
+                flush(&mut eob_run, &mut emit)?;
+                had_nonzero = true;
+            }
+            while zeros >= 16 {
                 emit(AcEvent::Symbol {
-                    symbol: (zeros << 4) | bits,
-                    value: encoded,
-                    bits,
+                    symbol: 0xf0,
+                    value: 0,
+                    bits: 0,
                 })?;
-                zeros = 0;
+                zeros -= 16;
             }
-            if start + last + 1 < end {
-                eob_run += 1;
-            }
-        } else {
-            eob_run += 1;
+            let bits = (16 - value.unsigned_abs().leading_zeros()) as u8;
+            let magnitude = if value < 0 {
+                i32::from(value) - 1
+            } else {
+                i32::from(value)
+            };
+            let encoded = (magnitude as u32 & ((1u32 << bits) - 1)) as u16;
+            emit(AcEvent::Symbol {
+                symbol: (zeros << 4) | bits,
+                value: encoded,
+                bits,
+            })?;
+            zeros = 0;
         }
-        // r=15 is reserved for ZRL, so an EOBRUN cannot exceed 2^15-1.
-        if eob_run == 32767 {
-            flush(&mut eob_run, &mut emit)?;
+        if !had_nonzero || zeros > 0 {
+            eob_run += 1;
+            // r=15 is reserved for ZRL, so an EOBRUN cannot exceed 2^15-1.
+            if eob_run == 32767 {
+                flush(&mut eob_run, &mut emit)?;
+            }
         }
     }
     flush(&mut eob_run, &mut emit)

@@ -193,6 +193,81 @@ fn predicted_real_ac_bytes_and_independent_pixels_match_on_sampling_restarts_odd
     }
 }
 #[test]
+fn successive_luma_preserves_signed_coefficients_and_falls_back_with_restarts() {
+    let mut seed = 3u32;
+    let mut random = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed >> 16
+    };
+    let q = [3; 64];
+    let mut plane = vec![0i16; 64 * 32 * 32];
+    for (i, block) in plane.chunks_exact_mut(64).enumerate() {
+        block[0] = (i % 31) as i16;
+        for (n, v) in block.iter_mut().enumerate().skip(1) {
+            let frequency = n % 8 + n / 8;
+            let scale = if frequency <= 2 { 2 } else { 64 };
+            *v = ((random() as i32 % 257 - 128) / scale) as i16;
+        }
+        // Mix long zero runs, corrections and newly significant signs.
+        if i % 9 == 0 {
+            block[1..].fill(0);
+            block[1] = -7;
+            block[23] = 6;
+            block[63] = if i % 2 == 0 { 1 } else { -2 };
+        }
+    }
+    let components = [QuantizedComponent {
+        horizontal_sampling_factor: 1,
+        vertical_sampling_factor: 1,
+        quantization_table: &q,
+        block_width: 32,
+        block_height: 32,
+        coefficients: &plane,
+    }];
+    for (cuts, expected) in [([3, 21], 1), ([10, 42], 2)] {
+        for restart in [0, 17] {
+            let encode = |adaptive| {
+                let image = QuantizedImage {
+                    width: 253,
+                    height: 255,
+                    color_type: JpegColorType::Luma,
+                    components: &components,
+                };
+                let mut bytes = Vec::new();
+                let mut e = Encoder::new(&mut bytes, 100);
+                e.set_progressive_scans(4);
+                e.set_optimized_huffman_tables(true);
+                e.set_progressive_eob_runs(true);
+                e.set_progressive_scan_huffman(true);
+                e.set_restart_interval(restart);
+                let bits = if adaptive {
+                    e.encode_quantized_adaptive_luma(image, cuts).unwrap()
+                } else {
+                    e.encode_quantized_split_luma(image, cuts).unwrap();
+                    0
+                };
+                (bytes, bits)
+            };
+            let (base, _) = encode(false);
+            let (trial, bits) = encode(true);
+            if restart == 0 {
+                assert_eq!(bits, expected);
+                assert!(trial.len() < base.len());
+            } else {
+                assert_eq!(bits, 0);
+                assert_eq!(trial, base);
+            }
+            let decode = |b: Vec<u8>| {
+                jpeg_decoder::Decoder::new(std::io::Cursor::new(b))
+                    .decode()
+                    .unwrap()
+            };
+            assert_eq!(decode(trial), decode(base));
+        }
+    }
+}
+
+#[test]
 fn invalid_optimization_configuration_returns_before_any_header() {
     let q = [1; 64];
     let data = [0i16; 64];

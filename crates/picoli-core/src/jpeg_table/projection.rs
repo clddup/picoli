@@ -156,43 +156,24 @@ pub fn build_bounded(
         if natural > 0 {
             let eigen = EIGEN[natural / 8] + EIGEN[natural % 8];
             base_edge += baseline_edge[natural] * eigen;
-            for quantizer in 1..=255u16 {
-                let (mut pixel, mut tile, mut edge, mut bits) = (0i128, 0i128, 0u64, 0i64);
-                let mut valid = true;
-                for (&(source, old), entry) in &hist[natural] {
-                    let coefficient = model::quantize(source, quantizer)
-                        .ok_or(Error::Argument("projection quantizer invalid"))?;
-                    let category = if coefficient == 0 {
-                        0
-                    } else {
-                        16 - coefficient.unsigned_abs().leading_zeros()
-                    } as usize;
-                    if category > 10 {
-                        valid = false;
-                        break;
+            let mut curve = model::Curve::new();
+            for (&(source, old), entry) in &hist[natural] {
+                curve.record(source.unsigned_abs(), |magnitude, category| {
+                    let new = if source < 0 { -magnitude } else { magnitude };
+                    let d = i128::from(new - old);
+                    let error = i64::from(source) - 8 * i64::from(new);
+                    solver::Total {
+                        pixel: (entry.pixel_a * d + entry.pixel_b) * d,
+                        tile: (entry.tile_a * d + entry.tile_b) * d,
+                        edge: i128::from(entry.weight * (error * error) as u64),
+                        rate: entry.rate[category],
                     }
-                    let new = i32::from(quantizer) * i32::from(coefficient);
-                    let delta_i64 = i64::from(new - old);
-                    let delta = i128::from(delta_i64);
-                    let delta_sq = i128::from(delta_i64 * delta_i64);
-                    pixel += entry.pixel_a * delta_sq + entry.pixel_b * delta;
-                    tile += entry.tile_a * delta_sq + entry.tile_b * delta;
-                    let error = i32::from(source) - 8 * new;
-                    let err_sq = u64::from((error * error) as u32);
-                    edge += entry.weight * err_sq;
-                    bits += entry.rate[category];
-                }
-                if valid {
-                    points.push(Point {
-                        quantizer,
-                        retain: false,
-                        pixel,
-                        edge: (i128::from(edge) - baseline_edge[natural]) * eigen,
-                        tile,
-                        rate: bits,
-                    });
-                }
+                });
             }
+            points.extend(curve.points().map(|mut point| {
+                point.edge = (point.edge - baseline_edge[natural]) * eigen;
+                point
+            }));
         }
         curves.push(solver::pareto(&points));
     }

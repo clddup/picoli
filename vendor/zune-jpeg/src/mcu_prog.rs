@@ -51,7 +51,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     #[inline(never)]
     pub(crate) fn decode_mcu_ycbcr_progressive(
         &mut self,
-        pixels: &mut [u8],
+        pixels: Option<&mut [u8]>,
     ) -> Result<(), DecodeErrors> {
         setup_component_params(self)?;
         #[cfg(feature = "experimental-coefficients")]
@@ -125,14 +125,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         // there are multiple scans in the stream, this should resolve the first scan
         let result = self.parse_entropy_coded_data(&mut stream, &mut block);
 
-        if result.is_err() {
-            return if self.options.strict_mode() {
-                Err(result.err().unwrap())
-            } else {
-                error!("{}", result.err().unwrap());
-                // Go process it and return as much as we can, exiting here
+        if let Err(e) = result {
+            if let Some(pixels) = pixels.filter(|_| !self.options.strict_mode()) {
+                error!("{}", e);
                 return self.finish_progressive_decoding(&block, pixels);
-            };
+            }
+            return Err(e);
         }
 
         // extract marker
@@ -220,7 +218,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
         }
 
-        self.finish_progressive_decoding(&block, pixels)?;
+        if let Some(pixels) = pixels {
+            self.finish_progressive_decoding(&block, pixels)?;
+        }
         #[cfg(feature = "experimental-coefficients")]
         self.coefficient_capture.complete_progressive(&mut block)?;
         Ok(())

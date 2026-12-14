@@ -22,18 +22,22 @@ pub fn capture(bytes: &[u8], budget: u64) -> Result<Captured, Error> {
         .map_err(|_| Error::Limit("capture side budget overflow"))?;
     capture_limited(bytes, side, side, budget / 8)
 }
+fn strict_options(width: usize, height: usize) -> DecoderOptions {
+    DecoderOptions::default()
+        .set_strict_mode(true)
+        .set_max_width(width)
+        .set_max_height(height)
+        .jpeg_set_out_colorspace(ColorSpace::RGB)
+}
+
 fn capture_limited(
     bytes: &[u8],
     width: usize,
     height: usize,
     payload: u64,
 ) -> Result<Captured, Error> {
-    let options = DecoderOptions::default()
-        .set_strict_mode(true)
-        .set_max_width(width)
-        .set_max_height(height)
-        .jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    let mut decoder =
+        JpegDecoder::new_with_options(ZCursor::new(bytes), strict_options(width, height));
     decoder.set_save_coefficients(
         usize::try_from(payload).map_err(|_| Error::Limit("capture payload overflow"))?,
     );
@@ -116,7 +120,34 @@ pub fn capture_generated(
     let (width, height) = reference.pixels.dimensions();
     generated_header(bytes, width, height, sampling)?;
     let captured = capture_limited(bytes, width as usize, height as usize, payload)?;
-    let frame = &captured.frame;
+    check_frame(&captured.frame, width, height, sampling)?;
+    Ok(captured)
+}
+
+pub(super) fn capture_spectrum(
+    bytes: &[u8],
+    reference: &Reference,
+    sampling: u16,
+    payload: u64,
+) -> Result<QuantizedCoefficients, Error> {
+    let (width, height) = reference.pixels.dimensions();
+    generated_header(bytes, width, height, sampling)?;
+    let options = strict_options(width as usize, height as usize);
+    let frame = JpegDecoder::new_with_options(ZCursor::new(bytes), options)
+        .decode_progressive_coefficients(
+            usize::try_from(payload).map_err(|_| Error::Limit("capture payload overflow"))?,
+        )
+        .map_err(|e| Error::InvalidJpeg(e.to_string()))?;
+    check_frame(&frame, width, height, sampling)?;
+    Ok(frame)
+}
+
+fn check_frame(
+    frame: &QuantizedCoefficients,
+    width: u32,
+    height: u32,
+    sampling: u16,
+) -> Result<(), Error> {
     let (h, v) = super::resources::sampling_factors(sampling)
         .ok_or(Error::Argument("JPEG table unsupported generated sampling"))?;
     if frame.width != width as usize
@@ -139,15 +170,16 @@ pub fn capture_generated(
             "JPEG table generated coefficient layout mismatch".into(),
         ));
     }
-    Ok(captured)
+    Ok(())
 }
 
 fn encode(
     reference: &Reference,
     frame: &QuantizedCoefficients,
     c: Coding,
+    cuts: Option<[u8; 2]>,
     writer: impl Write,
-) -> Result<(), EncodingError> {
+) -> Result<u8, EncodingError> {
     let bad = EncodingError::InvalidConfiguration;
     if !matches!(c.scans, 2 | 4) {
         return Err(bad("Coefficient scans must be2/4"));
@@ -184,12 +216,16 @@ fn encode(
     encoder.set_optimized_huffman_tables(true);
     encoder.set_progressive_eob_runs(c.eob_runs);
     encoder.set_progressive_scan_huffman(c.scan_huffman);
-    encoder.encode_quantized(QuantizedImage {
+    let image = QuantizedImage {
         width: u16::try_from(frame.width).map_err(|_| bad("JPEG width exceeds65535"))?,
         height: u16::try_from(frame.height).map_err(|_| bad("JPEG height exceeds65535"))?,
         color_type,
         components: &components,
-    })
+    };
+    match cuts {
+        Some(cuts) => encoder.encode_quantized_adaptive_luma(image, cuts),
+        None => encoder.encode_quantized(image).map(|()| 0),
+    }
 }
 
 #[cfg(test)]
@@ -199,7 +235,7 @@ pub fn serialize(
     c: Coding,
 ) -> Result<Vec<u8>, Error> {
     let mut data = Vec::new();
-    encode(reference, frame, c, &mut data).map_err(|e| Error::Encoding(e.to_string()))?;
+    encode(reference, frame, c, None, &mut data).map_err(|e| Error::Encoding(e.to_string()))?;
     reference.jpeg_metadata.attach(data)
 }
 
@@ -233,6 +269,16 @@ pub fn serialize_bounded(
     coding: Coding,
     limit: usize,
 ) -> Result<Option<Vec<u8>>, Error> {
+    Ok(serialize_layout(reference, frame, coding, limit, None)?.map(|(bytes, _)| bytes))
+}
+
+pub(super) fn serialize_layout(
+    reference: &Reference,
+    frame: &QuantizedCoefficients,
+    coding: Coding,
+    limit: usize,
+    cuts: Option<[u8; 2]>,
+) -> Result<Option<(Vec<u8>, u8)>, Error> {
     let mut data = Vec::new();
     data.try_reserve_exact(limit)
         .map_err(|_| Error::Limit("JPEG output allocation failed"))?;
@@ -241,8 +287,8 @@ pub fn serialize_bounded(
         limit,
         exceeded: false,
     };
-    match encode(reference, frame, coding, &mut output) {
-        Ok(()) => reference.jpeg_metadata.attach(output.data).map(Some),
+    match encode(reference, frame, coding, cuts, &mut output) {
+        Ok(bits) => Ok(Some((reference.jpeg_metadata.attach(output.data)?, bits))),
         Err(EncodingError::IoError(_)) if output.exceeded => Ok(None),
         Err(e) => Err(Error::Encoding(e.to_string())),
     }

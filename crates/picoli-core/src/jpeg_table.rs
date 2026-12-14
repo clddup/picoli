@@ -77,26 +77,27 @@ fn encode_solution_from_frame(
     }))
 }
 
-fn encode_solution(
+// Both searches start from the same captured control. Encode identical choices
+// only once; the single solution wins ties in both selection policies.
+fn encode_solutions(
     reference: &Reference,
     analysis: &Analysis,
-    current: &Candidate,
+    frame: zune_jpeg::QuantizedCoefficients,
     model: &model::Model,
-    solution: &solver::Solution,
+    (single, paired): (Option<&solver::Solution>, &solver::Solution),
     admission: &Admission,
     coding: Coding,
-) -> Result<Option<Alternative>, Error> {
-    let sampling = generated_sampling(&current.parameters)?;
-    let Captured { frame, pixels } = coefficient_io::capture_generated(
-        &current.data,
-        reference,
-        sampling,
-        admission.coefficients,
-    )?;
-    drop(pixels);
-    encode_solution_from_frame(
-        reference, analysis, frame, model, solution, admission, coding,
-    )
+) -> Result<(Option<Alternative>, Option<Alternative>), Error> {
+    let encode = |frame, solution| {
+        encode_solution_from_frame(
+            reference, analysis, frame, model, solution, admission, coding,
+        )
+    };
+    match single {
+        None => Ok((None, encode(frame, paired)?)),
+        Some(s) if s.choices == paired.choices => Ok((encode(frame, s)?, None)),
+        Some(s) => Ok((encode(frame.clone(), s)?, encode(frame, paired)?)),
+    }
 }
 
 fn generated_sampling(parameters: &Parameters) -> Result<u16, Error> {
@@ -105,6 +106,90 @@ fn generated_sampling(parameters: &Parameters) -> Result<u16, Error> {
         Parameters::JpegTableAllocated { control, .. } => generated_sampling(control),
         _ => Err(Error::Argument("JPEG table missing generated control")),
     }
+}
+
+/// Compare split and successive luma coding after all coefficient decisions.
+/// Preserve the original candidate (including its uniform scan provenance).
+pub(crate) fn split_luma(
+    source: &[u8],
+    reference: &Reference,
+    analysis: &Analysis,
+    candidates: &mut Vec<Candidate>,
+    strength: Strength,
+) -> Result<(), Error> {
+    let Some(current) = quality::best(candidates.iter(), strength) else {
+        return Ok(());
+    };
+    let mut control = &current.parameters;
+    while let Parameters::JpegTableAllocated { control: inner, .. }
+    | Parameters::JpegChromaRefined { control: inner, .. } = control
+    {
+        control = inner;
+    }
+    let Parameters::Jpeg {
+        sampling,
+        scan_huffman: true,
+        ..
+    } = *control
+    else {
+        return Ok(());
+    };
+    let Some(admit) =
+        resources::preflight(source, reference, analysis, candidates, current, sampling)
+    else {
+        return Ok(());
+    };
+    let frame =
+        coefficient_io::capture_spectrum(&current.data, reference, sampling, admit.coefficients)?;
+    // Dense spectra profit from a later split. Sparse ones concentrate most
+    // magnitude bits in the first two AC coefficients. Never price on metadata.
+    let payload = current.bytes.saturating_sub(reference.jpeg_metadata.len());
+    let cuts = if payload as u64 * 3 > frame.width as u64 * frame.height as u64 {
+        [10, 42]
+    } else {
+        [3, 21]
+    };
+    let coding = Coding {
+        scans: 4,
+        eob_runs: true,
+        scan_huffman: true,
+    };
+    let Some((data, bits)) = coefficient_io::serialize_layout(
+        reference,
+        &frame,
+        coding,
+        admit.output_limit,
+        Some(cuts),
+    )?
+    else {
+        return Ok(());
+    };
+    drop(frame);
+    if data.len() < current.bytes {
+        if cfg!(debug_assertions)
+            && crate::decode_with_budget(&data, analysis.memory_budget_bytes)?.pixels
+                != crate::decode_with_budget(&current.data, analysis.memory_budget_bytes)?.pixels
+        {
+            return Err(Error::Encoding("JPEG scan partition changed pixels".into()));
+        }
+        let control = Box::new(current.parameters.clone());
+        let (suffix, parameters) = if bits == 0 {
+            ("split-luma", Parameters::JpegSplitLuma { control, cuts })
+        } else {
+            (
+                "successive-luma",
+                Parameters::JpegSuccessiveLuma { control, bits },
+            )
+        };
+        candidates.push(Candidate {
+            id: format!("{}-{suffix}", current.id),
+            parameters,
+            bytes: data.len(),
+            data,
+            score: current.score.clone(),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn refine(
@@ -258,21 +343,14 @@ fn refine_original_with(
             ));
         }
     }
-    let plain = if let Some(single_sol) = &single {
-        encode_solution_from_frame(
-            reference,
-            analysis,
-            frame.clone(),
-            &model,
-            single_sol,
-            &admission,
-            coding,
-        )?
-    } else {
-        None
-    };
-    let raw = encode_solution_from_frame(
-        reference, analysis, frame, &model, &paired, &admission, coding,
+    let (plain, raw) = encode_solutions(
+        reference,
+        analysis,
+        frame,
+        &model,
+        (single.as_ref(), &paired),
+        &admission,
+        coding,
     )?;
     let accepted = |a: &Alternative| {
         a.data.len() < current.data.len() && nonworse(&a.score, &control_score, strength)

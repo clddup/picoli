@@ -9,6 +9,9 @@ use crate::{
     palette,
 };
 use image::RgbImage;
+use std::borrow::Cow;
+
+mod grid;
 
 pub(crate) const STEPS: [u8; 7] = [2, 3, 4, 6, 8, 12, 16];
 
@@ -222,8 +225,15 @@ pub(crate) fn search_bounded_with_target(
     limits: crate::quality::Limits,
     best_png_bytes: Option<usize>,
 ) -> Result<Option<Candidate>, Error> {
+    if reference
+        .alpha
+        .as_ref()
+        .is_some_and(|a| a.dimensions() != reference.pixels.dimensions())
+    {
+        return Err(Error::Argument("alpha dimensions differ from RGB"));
+    }
     let steps = steps(reference);
-    let opaque = if reference.alpha.is_none() {
+    let opaque = if reference.alpha.is_none() && steps != [1] {
         crate::analysis::opaque::OpaqueContext::new(analysis, limits)
     } else {
         None
@@ -231,14 +241,20 @@ pub(crate) fn search_bounded_with_target(
     let pixels = reference.pixels.width() as usize * reference.pixels.height() as usize;
     let use_strip =
         reference.alpha.is_none() && pixels >= 1_048_576 && reference.pixels.height() >= 192;
-    let mut best_trial: Option<(usize, u8, RgbImage, Score)> = None;
+    let mut best_trial: Option<(usize, u8, Cow<'_, RgbImage>, Score)> = None;
     let stop_at_first = pixels >= 1_048_576;
     // Probe largest quantization step first. On large images stop at the largest
     // accepted step; on smaller images evaluate all accepted steps so smooth
     // gradients can still pick an aligned smaller step.
     let width = reference.pixels.width() as usize;
     for &step in steps.iter().rev() {
-        let (mapped, score) = if let Some(ctx) = &opaque {
+        let (mapped, score) = if step == 1 {
+            // An integer residual quantized with step one is always exact.
+            let Some(score) = analysis.score_with_limits(&reference.pixels, limits)? else {
+                continue;
+            };
+            (Cow::Borrowed(&reference.pixels), score)
+        } else if let Some(ctx) = &opaque {
             let mut scorer = ctx.start();
             let Some(mapped) = map_rows(reference, step, |y, row| {
                 scorer.push_rgb_rows(y * width, row)
@@ -246,15 +262,30 @@ pub(crate) fn search_bounded_with_target(
             else {
                 continue;
             };
-            (mapped, scorer.finish())
+            (Cow::Owned(mapped), scorer.finish())
+        } else if let Some(mut scorer) = analysis.transparent_scorer(limits) {
+            let Some(mapped) = map_rows(reference, step, |_, row| {
+                row.chunks_exact(3)
+                    .all(|p| scorer.push_rgb([p[0], p[1], p[2]]))
+            })?
+            else {
+                continue;
+            };
+            let Some(score) = scorer.finish() else {
+                continue;
+            };
+            (Cow::Owned(mapped), score)
         } else {
             let mapped = map(reference, step)?;
             let Some(score) = analysis.score_with_limits(&mapped, limits)? else {
                 continue;
             };
-            (mapped, score)
+            (Cow::Owned(mapped), score)
         };
-        let rank_bytes = if use_strip {
+        let rank_bytes = if best_png_bytes.is_none() && (stop_at_first || steps.len() == 1) {
+            // No competing step or palette: the preview cannot affect selection.
+            0
+        } else if use_strip {
             palette::strip_price_truecolor(&mapped)?
         } else {
             let (fast_data, _) = palette::encode_truecolor_with(reference, &mapped, true)?;
@@ -270,7 +301,7 @@ pub(crate) fn search_bounded_with_target(
             break;
         }
     }
-    let Some((rank_bytes, step, mapped, score)) = best_trial else {
+    let Some((rank_bytes, step, mut mapped, mut score)) = best_trial else {
         return Ok(None);
     };
     if let Some(best_known) = best_png_bytes {
@@ -285,9 +316,30 @@ pub(crate) fn search_bounded_with_target(
             return Ok(None);
         }
     }
+    // Keep the search and its early exits unchanged. Only reconsider the
+    // winning step, within the same two-RGB-buffer peak as the search.
+    let mut suffix = "";
+    if step == 8
+        && pixels >= 65_536
+        && (reference.alpha.is_some() || !has_flat_runs(reference.pixels.as_raw(), width))
+        && let Some(alt) = grid::refine(reference, &mapped)
+    {
+        let bounds = crate::quality::Limits {
+            pixel: score.weighted_pixel_error,
+            edge: score.weighted_edge_error,
+            tile: score.worst_tile_error,
+        };
+        if let Some(candidate) = analysis.score_with_limits(&alt, bounds)?
+            && bounds.accepts(&candidate)
+        {
+            mapped = Cow::Owned(alt);
+            score = candidate;
+            suffix = "-grid";
+        }
+    }
     let (data, filter) = palette::encode_truecolor(reference, &mapped)?;
     Ok(Some(Candidate {
-        id: format!("png-predictive-step-{step}"),
+        id: format!("png-predictive-step-{step}{suffix}"),
         parameters: Parameters::PngPredictive { step, filter },
         bytes: data.len(),
         data,

@@ -205,103 +205,113 @@ fn run_png_palette_job(
     let exact = palette.len() >= 64 || hist.protects_light_detail();
     let mut mapper = palette::Mapper::with_histogram(reference, hist, &palette, exact);
     mapper.set_neighbor_ceiling(limits.pixel * 7.0);
-    let mut eval_coherence = |coherence: u32,
-                              zero_nearest: &mut Option<(Vec<u8>, Vec<u32>)>|
-     -> Result<Option<FastTrial>, Error> {
-        let (mut indices, reconstructed, score) = if let Some(context) = &opaque {
-            let nearest_ref = if exact && coherence > 0 {
-                zero_nearest
-                    .as_ref()
-                    .map(|(indices, dists)| (indices.as_slice(), dists.as_slice()))
-            } else {
-                None
-            };
-            let save_zero = exact && coherence == 0 && !hist.protects_light_detail();
-            let Some((indices, zero_dists, score)) = mapper.map_scored_indices_cached(
-                reference,
-                analysis,
-                coherence,
-                nearest_ref,
-                save_zero,
-                context,
-            ) else {
-                return Ok(None);
-            };
-            if save_zero && let Some(dists) = zero_dists {
-                *zero_nearest = Some((indices.clone(), dists));
-            }
-            (indices, None, score)
-        } else {
-            let Some((indices, reconstructed, score)) =
-                mapper.map_transparent_scored(reference, analysis, coherence, limits)
-            else {
-                return Ok(None);
-            };
-            (indices, Some(reconstructed), score)
-        };
-        let (ordered_palette, order, sample_filter) = if hist.protects_light_detail() {
-            let (arranged, order, filter) = crate::reorder::prepare_opaque_order(
-                &mut indices,
-                &palette,
-                reference.pixels.width(),
-                reference.pixels.height(),
-            )?;
-            (Some(arranged), order, filter)
-        } else {
-            (None, "as_generated", "auto")
-        };
-        let refit_tiles = mapper.take_refit_tiles();
-        let encoding_palette = ordered_palette.as_deref().unwrap_or(&palette);
-        let fast_bytes = if hist.protects_light_detail() {
-            0
-        } else if use_strip {
-            palette::strip_price_indexed(
-                &indices,
-                encoding_palette,
-                reference.pixels.width(),
-                reference.pixels.height(),
-            )?
-        } else {
-            let (fast_data, _) = palette::encode_for_reference_with(
-                reference,
-                &indices,
-                encoding_palette,
-                reconstructed.as_ref(),
-                true,
-            )?;
-            fast_data.len()
-        };
-        let id = if exact {
-            format!("png-exact-{colors}-coherence-{coherence}")
-        } else {
-            format!("png-{colors}-coherence-{coherence}")
-        };
-        Ok(Some(FastTrial {
-            fast_bytes,
-            id,
-            coherence,
-            exact,
-            indices,
-            ordered_palette,
-            refit_tiles,
-            order,
-            sample_filter,
-            reconstructed,
-            score,
-        }))
-    };
-
     let mut zero_nearest: Option<(Vec<u8>, Vec<u32>)> = None;
+    let mut eval_coherence =
+        |coherence: u32, previous: Option<&FastTrial>| -> Result<Option<FastTrial>, Error> {
+            let (mut indices, reconstructed, score) = if let Some(context) = &opaque {
+                let nearest_ref = if exact && coherence > 0 {
+                    zero_nearest
+                        .as_ref()
+                        .map(|(indices, dists)| (indices.as_slice(), dists.as_slice()))
+                } else {
+                    None
+                };
+                let save_zero = exact && coherence == 0 && !hist.protects_light_detail();
+                let Some((indices, zero_dists, score)) = mapper.map_scored_indices_cached(
+                    reference,
+                    analysis,
+                    coherence,
+                    nearest_ref,
+                    save_zero,
+                    context,
+                ) else {
+                    return Ok(None);
+                };
+                if save_zero && let Some(dists) = zero_dists {
+                    zero_nearest = Some((indices.clone(), dists));
+                }
+                (indices, None, score)
+            } else {
+                let Some((indices, reconstructed, score)) =
+                    mapper.map_transparent_scored(reference, analysis, coherence, limits)
+                else {
+                    return Ok(None);
+                };
+                (indices, Some(reconstructed), score)
+            };
+            let (ordered_palette, order, sample_filter) = if hist.protects_light_detail() {
+                let (arranged, order, filter) = crate::reorder::prepare_opaque_order(
+                    &mut indices,
+                    &palette,
+                    reference.pixels.width(),
+                    reference.pixels.height(),
+                )?;
+                (Some(arranged), order, filter)
+            } else {
+                (None, "as_generated", "auto")
+            };
+            let refit_tiles = mapper.take_refit_tiles();
+            let encoding_palette = ordered_palette.as_deref().unwrap_or(&palette);
+            let fast_bytes = if hist.protects_light_detail() {
+                0
+            } else if let Some(old) = previous.filter(|old| {
+                // The palette and source alpha are fixed across coherence probes.
+                // For transparent input, hidden RGB is preserved independently of
+                // the index, so compare the actual mapped RGB used by both encoders.
+                match (&reconstructed, &old.reconstructed) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => indices == old.indices,
+                    _ => false,
+                }
+            }) {
+                old.fast_bytes
+            } else if use_strip {
+                palette::strip_price_indexed(
+                    &indices,
+                    encoding_palette,
+                    reference.pixels.width(),
+                    reference.pixels.height(),
+                )?
+            } else {
+                let (fast_data, _) = palette::encode_for_reference_with(
+                    reference,
+                    &indices,
+                    encoding_palette,
+                    reconstructed.as_ref(),
+                    true,
+                )?;
+                fast_data.len()
+            };
+            let id = if exact {
+                format!("png-exact-{colors}-coherence-{coherence}")
+            } else {
+                format!("png-{colors}-coherence-{coherence}")
+            };
+            Ok(Some(FastTrial {
+                fast_bytes,
+                id,
+                coherence,
+                exact,
+                indices,
+                ordered_palette,
+                refit_tiles,
+                order,
+                sample_filter,
+                reconstructed,
+                score,
+            }))
+        };
+
     let trial = if hist.protects_light_detail() {
         // A local error ceiling and content-specific index layout share one spatial
         // trial; keep existing global/tile scoring and nearest-only fallback.
         // avoid a separate complete nearest-color mapping/scoring/encoding pass.
         // Retain the nearest-only fallback if a local/global score rejects it.
         let coherence = (limits.pixel * 16.0).min(8192.0) as u32;
-        if let Some(trial) = eval_coherence(coherence, &mut zero_nearest)? {
+        if let Some(trial) = eval_coherence(coherence, None)? {
             trial
         } else if coherence > 0 {
-            let Some(trial) = eval_coherence(0, &mut zero_nearest)? else {
+            let Some(trial) = eval_coherence(0, None)? else {
                 return Ok(PaletteOutcome::RejectedQuality);
             };
             trial
@@ -309,7 +319,7 @@ fn run_png_palette_job(
             return Ok(PaletteOutcome::RejectedQuality);
         }
     } else {
-        let Some(base_trial) = eval_coherence(0, &mut zero_nearest)? else {
+        let Some(base_trial) = eval_coherence(0, None)? else {
             return Ok(PaletteOutcome::RejectedQuality);
         };
         let mut best_trial = base_trial;
@@ -320,7 +330,7 @@ fn run_png_palette_job(
             let mut high = GRID.len();
             while low < high {
                 let mid = (low + high) / 2;
-                if let Some(trial) = eval_coherence(GRID[mid], &mut zero_nearest)? {
+                if let Some(trial) = eval_coherence(GRID[mid], Some(&best_trial))? {
                     if (trial.fast_bytes, &trial.id) < (best_trial.fast_bytes, &best_trial.id) {
                         best_trial = trial;
                     }
@@ -622,6 +632,16 @@ pub fn refine_jpeg_scan_huffman_candidates(
     candidates: &mut Vec<Candidate>,
     strength: Strength,
 ) -> Result<(), Error> {
+    refine_jpeg_scans(reference, analysis, candidates, strength, None)
+}
+
+fn refine_jpeg_scans(
+    reference: &Reference,
+    analysis: &Analysis,
+    candidates: &mut Vec<Candidate>,
+    strength: Strength,
+    prepared: Option<jpeg::PreparedSampling>,
+) -> Result<(), Error> {
     let Some(winner) = best(candidates.iter(), strength) else {
         return Ok(());
     };
@@ -642,7 +662,10 @@ pub fn refine_jpeg_scan_huffman_candidates(
     let mut refined = None;
     #[cfg(debug_assertions)]
     let mut before = None;
-    let mut prepared = crate::jpeg::PreparedSampling::new(reference, sampling)?;
+    let mut prepared = match prepared.filter(|p| p.sampling == sampling) {
+        Some(p) => p,
+        None => jpeg::PreparedSampling::new(reference, sampling)?,
+    };
     for scans in [2, 4] {
         let data = crate::jpeg::encode_entropy_prepared(
             &mut prepared,
@@ -758,6 +781,34 @@ pub fn refine_jpeg_chroma_fast(
     strength: Strength,
 ) -> Result<(), Error> {
     crate::jpeg_table::refine_chroma_fast(source, reference, analysis, candidates, strength)
+}
+
+/// Finish generated JPEGs after uniform per-scan Huffman selection. Only
+/// change scan layout after the table and chroma passes have used that control.
+pub fn finish_jpeg_candidates(
+    source: &[u8],
+    reference: &Reference,
+    analysis: &Analysis,
+    candidates: &mut Vec<Candidate>,
+    strength: Strength,
+) -> Result<(), Error> {
+    if reference.source_format != "jpeg" {
+        return Ok(());
+    }
+    let pixels = u64::from(reference.pixels.width()) * u64::from(reference.pixels.height());
+    refine_jpeg_table_fast(source, reference, analysis, candidates, strength)?;
+    let winner_sampling = best(candidates.iter(), strength).and_then(|c| match &c.parameters {
+        Parameters::Jpeg { sampling, .. } => Some(*sampling),
+        Parameters::JpegTableAllocated { control, .. } => match control.as_ref() {
+            Parameters::Jpeg { sampling, .. } => Some(*sampling),
+            _ => None,
+        },
+        _ => None,
+    });
+    if winner_sampling != Some(420) && pixels <= 2_500_000 {
+        refine_jpeg_chroma_fast(source, reference, analysis, candidates, strength)?;
+    }
+    crate::jpeg_table::split_luma(source, reference, analysis, candidates, strength)
 }
 
 /// One budget-admitted, exact-pixel PNG rate-filter finisher. No quality budget
@@ -878,17 +929,16 @@ fn generate_jpeg_candidates(
                 candidates.push(c);
             }
         }
+        // Finish while the final sampling's FDCT is still live. If an earlier
+        // sampling won, drop this one before preparing the winner instead.
+        if sampling == 444 || max_scale >= 25 {
+            return refine_jpeg_scans(reference, analysis, candidates, strength, Some(prepared));
+        }
         if sampling == 420 && sampling_accepted {
-            if max_scale >= 25 {
-                break;
-            }
             skip_422 = true;
-        } else if sampling == 422 && sampling_accepted && max_scale >= 25 {
-            break;
         }
     }
-
-    Ok(())
+    unreachable!("444 always terminates JPEG search")
 }
 
 pub fn compress_with_budget(
@@ -1038,19 +1088,7 @@ pub fn compress_with_policy(
         }
     }
     if reference.source_format == "jpeg" {
-        refine_jpeg_scan_huffman_candidates(&reference, &analysis, &mut candidates, strength)?;
-        refine_jpeg_table_fast(source, &reference, &analysis, &mut candidates, strength)?;
-        let winner_sampling = best(candidates.iter(), strength).and_then(|c| match &c.parameters {
-            Parameters::Jpeg { sampling, .. } => Some(*sampling),
-            Parameters::JpegTableAllocated { control, .. } => match control.as_ref() {
-                Parameters::Jpeg { sampling, .. } => Some(*sampling),
-                _ => None,
-            },
-            _ => None,
-        });
-        if winner_sampling != Some(420) && pixels <= 2_500_000 {
-            refine_jpeg_chroma_fast(source, &reference, &analysis, &mut candidates, strength)?;
-        }
+        finish_jpeg_candidates(source, &reference, &analysis, &mut candidates, strength)?;
     } else {
         finish_png_candidates(source, &reference, &analysis, &mut candidates, strength)?;
     }
@@ -1075,15 +1113,7 @@ pub fn compress_with_policy(
         && let Ok(Some(metadata)) = crate::png_jpeg_metadata::prepare(source)
     {
         let mut alternatives = Vec::new();
-        if generate_jpeg_candidates(&reference, &analysis, &mut alternatives, strength).is_ok()
-            && refine_jpeg_scan_huffman_candidates(
-                &reference,
-                &analysis,
-                &mut alternatives,
-                strength,
-            )
-            .is_ok()
-        {
+        if generate_jpeg_candidates(&reference, &analysis, &mut alternatives, strength).is_ok() {
             alternatives.sort_by_key(|candidate| candidate.bytes);
             for mut candidate in alternatives {
                 if candidate.bytes >= selected.bytes {

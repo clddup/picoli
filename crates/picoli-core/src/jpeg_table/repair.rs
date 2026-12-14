@@ -1,7 +1,7 @@
 //! Conditional v84 coupled quality repair. Called only after a fully emitted
 //! v81 quality rejection has a strict size opportunity over the post-v81 winner.
 use super::{
-    Captured, Coding, coefficient_io, coupled, encode_solution, generated_sampling, nonworse,
+    Captured, Coding, coefficient_io, coupled, encode_solutions, generated_sampling, nonworse,
     projection, resources,
 };
 use crate::{
@@ -95,9 +95,7 @@ pub(super) fn refine(
     debug_assert!(model.histogram_entries <= admission.histogram_entries);
     let (single, single_guard) = coupled::solve(&model, &frame, analysis, &pixels, false)?;
     let (paired, paired_guard) = coupled::solve(&model, &frame, analysis, &pixels, true)?;
-    // Each solve owns/releases its own factors, field and fallible step cache.
-    // No coupled state, original RGB or original snapshot survives serialization.
-    drop(frame);
+    // Both searches release their joint fields before serialization.
     drop(pixels);
     for (solution, guard) in [(&single, &single_guard), (&paired, &paired_guard)] {
         if solution.total.pixel > 0
@@ -112,11 +110,14 @@ pub(super) fn refine(
             ));
         }
     }
-    let plain = encode_solution(
-        reference, analysis, current, &model, &single, &admission, coding,
-    )?;
-    let raw = encode_solution(
-        reference, analysis, current, &model, &paired, &admission, coding,
+    let (plain, raw) = encode_solutions(
+        reference,
+        analysis,
+        frame,
+        &model,
+        (Some(&single), &paired),
+        &admission,
+        coding,
     )?;
     let accepted = |a: &super::Alternative| {
         a.data.len() < current.data.len() && nonworse(&a.score, &control_score, strength)

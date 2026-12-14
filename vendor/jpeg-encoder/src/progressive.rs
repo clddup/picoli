@@ -46,6 +46,18 @@ pub(crate) fn ac_events<E>(
     start: usize,
     end: usize,
     restart_interval: u16,
+    emit: impl FnMut(AcEvent) -> Result<(), E>,
+) -> Result<(), E> {
+    initial_ac_events(blocks, start, end, restart_interval, 0, emit)
+}
+
+/// Initial successive-approximation scans discard magnitude bits, not sign bits.
+pub(crate) fn initial_ac_events<E>(
+    blocks: &[AlignedBlock],
+    start: usize,
+    end: usize,
+    restart_interval: u16,
+    low: u8,
     mut emit: impl FnMut(AcEvent) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut eob_run = 0u16;
@@ -58,19 +70,18 @@ pub(crate) fn ac_events<E>(
             emit(AcEvent::Restart(restart))?;
             next_restart += interval;
         }
-        let mut had_nonzero = false;
-        let mut zeros = 0u8;
-        for &value in &block.data[start..end] {
-            if value == 0 {
-                zeros += 1;
+        let mut next = start;
+        for (z, value) in block.nonzero(start, end) {
+            let magnitude = value.unsigned_abs() >> low;
+            if magnitude == 0 {
                 continue;
             }
-            if !had_nonzero {
-                // EOBRUN covers only trailing zeros and subsequent all-zero blocks.
+            if next == start {
                 // A new nonzero coefficient must first consume the pending run.
                 flush(&mut eob_run, &mut emit)?;
-                had_nonzero = true;
             }
+            let mut zeros = (z - next) as u8;
+            next = z + 1;
             while zeros >= 16 {
                 emit(AcEvent::Symbol {
                     symbol: 0xf0,
@@ -79,11 +90,11 @@ pub(crate) fn ac_events<E>(
                 })?;
                 zeros -= 16;
             }
-            let bits = (16 - value.unsigned_abs().leading_zeros()) as u8;
+            let bits = (16 - magnitude.leading_zeros()) as u8;
             let magnitude = if value < 0 {
-                i32::from(value) - 1
+                !i32::from(magnitude)
             } else {
-                i32::from(value)
+                i32::from(magnitude)
             };
             let encoded = (magnitude as u32 & ((1u32 << bits) - 1)) as u16;
             emit(AcEvent::Symbol {
@@ -91,9 +102,8 @@ pub(crate) fn ac_events<E>(
                 value: encoded,
                 bits,
             })?;
-            zeros = 0;
         }
-        if !had_nonzero || zeros > 0 {
+        if next < end {
             eob_run += 1;
             // r=15 is reserved for ZRL, so an EOBRUN cannot exceed 2^15-1.
             if eob_run == 32767 {

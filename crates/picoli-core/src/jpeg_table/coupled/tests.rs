@@ -124,6 +124,26 @@ fn brute(state: &State<'_>, choices: &[usize]) -> (Vec<i64>, i128, i128) {
     (field, pixel, tile)
 }
 #[test]
+fn split_block_cost_matches_wide_arithmetic_with_signed_terms_and_fallbacks() {
+    let mut factors = core::array::from_fn(|i| [1_900_000 + i as i32, i32::MIN + i as i32]);
+    let mut field = core::array::from_fn(|i| if i % 3 == 0 { -(1 << 30) + 1 } else { 1 << 22 });
+    for a in [-9_000, -250, 0, 127, 8191] {
+        for second in [None, Some(&BASIS[63])] {
+            assert_eq!(
+                State::block_cost(&factors, &field, &BASIS[1], second, a, -115),
+                State::wide_block_cost(&factors, &field, &BASIS[1], second, a, -115)
+            );
+        }
+    }
+    field[63] = 1 << 30;
+    factors[62][0] = 1 << 24;
+    assert_eq!(
+        State::block_cost(&factors, &field, &BASIS[2], None, -12, 0),
+        State::wide_block_cost(&factors, &field, &BASIS[2], None, -12, 0)
+    );
+}
+
+#[test]
 fn incremental_joint_preview_and_commit_equal_full_frequency_field_with_odd_edges() {
     let r = Reference {
         pixels: RgbImage::from_fn(19, 17, |x, y| {
@@ -183,10 +203,10 @@ fn incremental_joint_preview_and_commit_equal_full_frequency_field_with_odd_edge
         }
         let (field, pixel, tile) = brute(&state, &next);
         assert_eq!(
-            state.preview(&choices, change),
+            (state.pixel_cost(change), state.tile_cost(change)),
             (pixel - state.pixel, tile - state.tile)
         );
-        let accepted = state.try_move(&choices, change);
+        let accepted = state.try_move(change);
         assert_eq!(accepted, pixel <= 0 && tile <= 0);
         if accepted {
             assert_eq!(state.flat_field(), field);

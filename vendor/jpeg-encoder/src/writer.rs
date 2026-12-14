@@ -360,27 +360,19 @@ impl<W: JfifWrite> JfifWriter<W> {
         end: usize,
         ac_table: &HuffmanTable,
     ) -> Result<(), EncodingError> {
-        let mut zero_run = 0;
-
-        for &value in &block.data[start..end] {
-            if value == 0 {
-                zero_run += 1;
-            } else {
-                while zero_run > 15 {
-                    self.huffman_encode(0xF0, ac_table)?;
-                    zero_run -= 16;
-                }
-
-                let (size, value) = get_code(value);
-                let symbol = (zero_run << 4) | size;
-
-                self.huffman_encode_value(size, symbol, value, ac_table)?;
-
-                zero_run = 0;
+        let mut next = start;
+        for (z, value) in block.nonzero(start, end) {
+            let mut zero_run = (z - next) as u8;
+            while zero_run > 15 {
+                self.huffman_encode(0xF0, ac_table)?;
+                zero_run -= 16;
             }
+            let (size, value) = get_code(value);
+            self.huffman_encode_value(size, (zero_run << 4) | size, value, ac_table)?;
+            next = z + 1;
         }
 
-        if zero_run > 0 {
+        if next < end {
             self.huffman_encode(0x00, ac_table)?;
         }
 
@@ -426,6 +418,16 @@ impl<W: JfifWrite> JfifWriter<W> {
         components: &[&Component],
         spectral: Option<(u8, u8)>,
     ) -> Result<(), EncodingError> {
+        self.write_scan_header_at(components, spectral, 0, 0)
+    }
+
+    pub(crate) fn write_scan_header_at(
+        &mut self,
+        components: &[&Component],
+        spectral: Option<(u8, u8)>,
+        high: u8,
+        low: u8,
+    ) -> Result<(), EncodingError> {
         self.write_marker(Marker::SOS)?;
 
         self.write_u16(2 + 1 + (components.len() as u16) * 2 + 3)?;
@@ -446,7 +448,7 @@ impl<W: JfifWrite> JfifWriter<W> {
         self.write_u8(spectral_end)?;
 
         // Successive approximation bit position high and low
-        self.write_u8(0)?;
+        self.write_u8((high << 4) | low)?;
 
         Ok(())
     }

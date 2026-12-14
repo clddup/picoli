@@ -55,6 +55,45 @@ impl AlignedBlock {
     pub const fn new(data: [i16; 64]) -> Self {
         AlignedBlock { data }
     }
+
+    /// Positions are absolute zigzag indices, so gaps give zero-run lengths.
+    #[inline(always)]
+    pub(crate) fn nonzero(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> impl Iterator<Item = (usize, i16)> + '_ {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let mask16 = |s: &[i16]| {
+            use core::arch::wasm32::*;
+            let lo = i16x8(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
+            let hi = i16x8(s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]);
+            // Signed saturation preserves zero and the sign of every nonzero.
+            let v = i8x16_narrow_i16x8(lo, hi);
+            u64::from(i8x16_bitmask(i8x16_ne(v, i8x16_splat(0))))
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        let mask16 = |s: &[i16]| {
+            let mut mask = 0u16;
+            for (z, &value) in s.iter().enumerate() {
+                mask |= u16::from(value != 0) << z;
+            }
+            u64::from(mask)
+        };
+        let mut mask = mask16(&self.data[..16])
+            | (mask16(&self.data[16..32]) << 16)
+            | (mask16(&self.data[32..48]) << 32)
+            | (mask16(&self.data[48..]) << 48);
+        mask &= (u64::MAX << start) & (u64::MAX >> (64 - end));
+        core::iter::from_fn(move || {
+            if mask == 0 {
+                return None;
+            }
+            let z = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            Some((z, self.data[z]))
+        })
+    }
 }
 
 impl Default for AlignedBlock {
@@ -1410,26 +1449,15 @@ impl<W: JfifWrite> Encoder<W> {
                             }
 
                             for block in &blocks[i] {
-                                let mut zero_run = 0;
-
-                                for &value in &block.data[start..end] {
-                                    if value == 0 {
-                                        zero_run += 1;
-                                    } else {
-                                        while zero_run > 15 {
-                                            ac_freq[0xF0] += 1;
-                                            zero_run -= 16;
-                                        }
-                                        let num_bits = get_num_bits(value);
-                                        let symbol = (zero_run << 4) | num_bits;
-
-                                        ac_freq[symbol as usize] += 1;
-
-                                        zero_run = 0;
-                                    }
+                                let mut next = start;
+                                for (z, value) in block.nonzero(start, end) {
+                                    let run = z - next;
+                                    ac_freq[0xF0] += (run / 16) as u32;
+                                    let symbol = ((run as u8) << 4) | get_num_bits(value);
+                                    ac_freq[symbol as usize] += 1;
+                                    next = z + 1;
                                 }
-
-                                if zero_run > 0 {
+                                if next < end {
                                     ac_freq[0] += 1;
                                 }
                             }

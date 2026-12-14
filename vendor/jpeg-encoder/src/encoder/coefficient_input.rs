@@ -204,12 +204,7 @@ impl PreparedFdct {
         }
     }
 
-    pub fn quantize_into(
-        &self,
-        luma: &[u16; 64],
-        chroma: &[u16; 64],
-        out: &mut [Vec<i16>; 3],
-    ) {
+    pub fn quantize_into(&self, luma: &[u16; 64], chroma: &[u16; 64], out: &mut [Vec<i16>; 3]) {
         let quantizers = PreparedQuantizers::new(luma, chroma);
         for (i, comp) in self.components.iter().enumerate() {
             let total = comp.block_width * comp.block_height * 64;
@@ -241,14 +236,50 @@ pub struct QuantizedImage<'a> {
     pub color_type: JpegColorType,
     pub components: &'a [QuantizedComponent<'a>],
 }
+enum ScanPlan {
+    Uniform,
+    Optimal,
+    SplitLuma { cuts: [u8; 2], refine: bool },
+}
+
 impl<W: JfifWrite> Encoder<W> {
     /// Serialize supplied coefficients without dequantization/requantization,
     /// color conversion, resampling or FDCT. Sampling/tables come from the
     /// coefficient frame, not the pixel-input quality settings. Progressive2/4
     /// is required; configured pixel AC RDO is rejected rather than ignored.
     pub fn encode_quantized(self, image: QuantizedImage<'_>) -> Result<(), EncodingError> {
-        self.encode_quantized_impl(image, false).map(|_| ())
+        self.encode_quantized_impl(image, ScanPlan::Uniform)
+            .map(|_| ())
     }
+    /// Three half-open luma AC bands split at `cuts`, one AC band per chroma
+    /// component. Unlike the exact scan search this emits only one layout.
+    pub fn encode_quantized_split_luma(
+        self,
+        image: QuantizedImage<'_>,
+        cuts: [u8; 2],
+    ) -> Result<(), EncodingError> {
+        self.encode_quantized_impl(
+            image,
+            ScanPlan::SplitLuma {
+                cuts,
+                refine: false,
+            },
+        )
+        .map(|_| ())
+    }
+    /// Compare split luma against successive approximation without changing
+    /// the coefficients. Returns the number of refinement scans (zero when
+    /// the split wins or restarts preclude refinement). The initial AC bands
+    /// for refinement are 1..6 and 6..64, with no DC or chroma changes.
+    pub fn encode_quantized_adaptive_luma(
+        self,
+        image: QuantizedImage<'_>,
+        cuts: [u8; 2],
+    ) -> Result<u8, EncodingError> {
+        self.encode_quantized_impl(image, ScanPlan::SplitLuma { cuts, refine: true })
+            .map(|(_, bits)| bits)
+    }
+
     /// Select component-specific AC spectral partitions using exact emitted-byte
     /// costs on fixed DCT frequency-shell endpoints (plus legacy split42).
     /// Every coefficient, DQT and sampling factor remains unchanged. Requires
@@ -257,7 +288,8 @@ impl<W: JfifWrite> Encoder<W> {
         self,
         image: QuantizedImage<'_>,
     ) -> Result<super::ScanOptimizationReport, EncodingError> {
-        self.encode_quantized_impl(image, true)?
+        self.encode_quantized_impl(image, ScanPlan::Optimal)?
+            .0
             .ok_or(EncodingError::InvalidConfiguration(
                 "Missing optimized scan report",
             ))
@@ -265,10 +297,15 @@ impl<W: JfifWrite> Encoder<W> {
     fn encode_quantized_impl(
         mut self,
         image: QuantizedImage<'_>,
-        optimized: bool,
-    ) -> Result<Option<super::ScanOptimizationReport>, EncodingError> {
+        plan: ScanPlan,
+    ) -> Result<(Option<super::ScanOptimizationReport>, u8), EncodingError> {
         let bad = EncodingError::InvalidConfiguration;
-        if optimized
+        if let ScanPlan::SplitLuma { cuts: [a, b], .. } = plan {
+            if !(1 < a && a < b && b < 64) {
+                return Err(bad("Invalid luma spectral cuts"));
+            }
+        }
+        if !matches!(plan, ScanPlan::Uniform)
             && !(self.optimize_huffman_table
                 && self.progressive_eob_runs
                 && self.progressive_scan_huffman)
@@ -373,9 +410,9 @@ impl<W: JfifWrite> Encoder<W> {
             for by in 0..rows {
                 for bx in 0..cols {
                     let offset = (by * c.block_width + bx) * 64;
-                    let q = AlignedBlock::new(core::array::from_fn(|z| {
-                        c.coefficients[offset + (ZIGZAG[z] as usize & 0x3f)]
-                    }));
+                    let src = &c.coefficients[offset..offset + 64];
+                    let q =
+                        AlignedBlock::new(core::array::from_fn(|z| src[ZIGZAG[z] as usize & 0x3f]));
                     let index = blocks[i].len();
                     if restart > 0 && index.is_multiple_of(restart) {
                         previous_dc = 0;
@@ -383,9 +420,10 @@ impl<W: JfifWrite> Encoder<W> {
                     let delta = q.data[0]
                         .checked_sub(previous_dc)
                         .ok_or_else(|| bad("Coefficient DC difference overflow"))?;
-                    if delta.unsigned_abs() > 2047
-                        || q.data[1..].iter().any(|x| x.unsigned_abs() > 1023)
-                    {
+                    // Reduce in natural order so the AC category guard can use
+                    // contiguous SIMD loads, without a branch per coefficient.
+                    let max_ac = src[1..].iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+                    if delta.unsigned_abs() > 2047 || max_ac > 1023 {
                         return Err(bad(
                             "Coefficient magnitude exceeds8-bit JPEG coding categories",
                         ));
@@ -397,7 +435,7 @@ impl<W: JfifWrite> Encoder<W> {
         }
         // All layouts, lengths and coding categories checked before any header.
         self.init_components(image.color_type);
-        let report = if optimized {
+        let report = if matches!(plan, ScanPlan::Optimal) {
             Some(super::optimized_scan::plan(
                 &self.components,
                 &blocks,
@@ -415,13 +453,36 @@ impl<W: JfifWrite> Encoder<W> {
             self.optimize_huffman_table(&blocks);
         }
         self.write_frame_header_values(image.width, image.height, n, &q_tables)?;
-        if let Some(report) = &report {
+        let mut refinement_bits = 0;
+        if !matches!(plan, ScanPlan::Uniform) {
             self.write_progressive_dc_coefficients(&blocks)?;
-            for (i, bands) in report.component_bands.iter().enumerate() {
+            for (i, component) in self.components.iter().enumerate() {
+                let luma;
+                let bands: &[(u8, u8)] = match (&report, &plan) {
+                    (Some(r), _) => &r.component_bands[i],
+                    (_, ScanPlan::SplitLuma { cuts: [a, b], .. }) if i == 0 => {
+                        luma = [(1, *a), (*a, *b), (*b, 64)];
+                        &luma
+                    }
+                    _ => &[(1, 64)],
+                };
+                if i == 0
+                    && matches!(plan, ScanPlan::SplitLuma { refine: true, .. })
+                    && self.restart_interval.unwrap_or(0) == 0
+                {
+                    let bits = if bands[0].1 == 10 { 2 } else { 1 };
+                    if let Some(ac) = super::optimized_scan::successive::smaller(
+                        component, &blocks[i], bands, bits,
+                    ) {
+                        self.writer.write(&ac)?;
+                        refinement_bits = bits;
+                        continue;
+                    }
+                }
                 for &(start, end) in bands {
                     super::optimized_scan::write_band(
                         &mut self.writer,
-                        &self.components[i],
+                        component,
                         &blocks[i],
                         usize::from(start),
                         usize::from(end),
@@ -433,7 +494,7 @@ impl<W: JfifWrite> Encoder<W> {
             self.write_progressive_coefficients(scans, &blocks)?;
         }
         self.writer.write_marker(Marker::EOI)?;
-        Ok(report)
+        Ok((report, refinement_bits))
     }
 }
 #[cfg(test)]

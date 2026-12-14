@@ -4,6 +4,46 @@ use image::Rgb;
 use jpeg_encoder::{
     ChromaSubsamplingMethod, ColorType, Encoder, QuantizationTableType, SamplingFactor,
 };
+#[test]
+fn folded_curve_matches_all_quantizers_at_rounding_and_category_boundaries() {
+    for values in [
+        &[0i16, 1, 3, -4, 5, -7, 8, 1019, -1020, 1021][..],
+        &[8187, -8188, 8189, 0, -3],
+        &[i16::MIN, 0, 4, i16::MAX],
+    ] {
+        let mut curve = Curve::new();
+        for &v in values {
+            curve.record(v.unsigned_abs(), |m, category| solver::Total {
+                pixel: i128::from(m),
+                edge: i128::from(m) * i128::from(m),
+                tile: -i128::from(m),
+                rate: category as i64 - 5,
+            });
+        }
+        let mut points = curve.points();
+        for q in 1..=255 {
+            let mut expected = Point {
+                retain: false,
+                ..Point::keep(q)
+            };
+            let mut legal = true;
+            for &v in values {
+                let mag = quantize(v, q).unwrap().unsigned_abs();
+                legal &= mag <= 1023;
+                let m = i128::from(mag) * i128::from(q);
+                expected.pixel += m;
+                expected.edge += m * m;
+                expected.tile -= m;
+                expected.rate += i64::from(16 - mag.leading_zeros()) - 5;
+            }
+            if legal {
+                assert_eq!(points.next(), Some(expected));
+            }
+        }
+        assert!(points.next().is_none());
+    }
+}
+
 fn reference(width: u32, height: u32) -> Reference {
     Reference {
         pixels: RgbImage::from_fn(width, height, |x, y| {

@@ -67,6 +67,66 @@ pub fn quantize(value: i16, q: u16) -> Option<i16> {
     let magnitude = (i32::from(value).abs() + step / 2) / step;
     i16::try_from(if value < 0 { -magnitude } else { magnitude }).ok()
 }
+/// All q > |source| / 4 round this FDCT coefficient to zero. Charge that
+/// common tail once, then correct only quantizers with a nonzero coefficient.
+/// Working per histogram entry also avoids 255 traversals of the same map.
+pub(super) struct Curve {
+    zero: solver::Total,
+    corrections: Vec<solver::Total>,
+    invalid_through: usize,
+}
+impl Curve {
+    pub(super) fn new() -> Self {
+        Self {
+            corrections: vec![solver::Total::default(); 256],
+            zero: solver::Total::default(),
+            invalid_through: 0,
+        }
+    }
+
+    // `cost` takes the dequantized magnitude and its encoded category.
+    pub(super) fn record(&mut self, source: u16, cost: impl Fn(i32, usize) -> solver::Total) {
+        let zero = cost(0, 0);
+        self.zero.pixel += zero.pixel;
+        self.zero.edge += zero.edge;
+        self.zero.tile += zero.tile;
+        self.zero.rate += zero.rate;
+        let last = usize::from(source / 4).min(255);
+        for q in self.invalid_through + 1..=last {
+            let step = 8 * q as i32;
+            let magnitude = (i32::from(source) + step / 2) / step;
+            // Magnitudes decrease monotonically: illegal AC values exclude
+            // this quantizer and all finer ones, for the entire frequency.
+            if magnitude > 1023 {
+                self.invalid_through = q;
+                continue;
+            }
+            let category = (32 - magnitude.leading_zeros()) as usize;
+            let actual = cost(q as i32 * magnitude, category);
+            let d = &mut self.corrections[q];
+            d.pixel += actual.pixel - zero.pixel;
+            d.edge += actual.edge - zero.edge;
+            d.tile += actual.tile - zero.tile;
+            d.rate += actual.rate - zero.rate;
+        }
+    }
+
+    pub(super) fn points(self) -> impl Iterator<Item = Point> {
+        self.corrections
+            .into_iter()
+            .enumerate()
+            .skip(self.invalid_through + 1)
+            .map(move |(q, d)| Point {
+                quantizer: q as u16,
+                retain: false,
+                pixel: self.zero.pixel + d.pixel,
+                edge: self.zero.edge + d.edge,
+                tile: self.zero.tile + d.tile,
+                rate: self.zero.rate + d.rate,
+            })
+    }
+}
+
 pub(super) fn critical(analysis: &Analysis, current: &RgbImage) -> (usize, usize) {
     let (width, height) = current.dimensions();
     let mut best = (0u64, 1u64, 0usize, 0usize);
@@ -226,62 +286,31 @@ pub fn build_bounded(
             base_pixel += baseline[natural].0;
             base_edge += baseline[natural].0 * eigen;
             base_tile += baseline[natural].1;
-            let fh = &mut hist[natural];
-            fh.flat_present.sort_unstable();
-            for quantizer in 1..=255u16 {
-                let (mut pixel, mut tile, mut bits) = (0u64, 0u64, 0i64);
-                let mut valid = true;
-                let step = 8 * i32::from(quantizer);
-                let half_step = step / 2;
-                for &source in &fh.flat_present {
-                    let entry = &fh.flat[usize::from(source)];
-                    let magnitude = (i32::from(source) + half_step) / step;
-                    let category = if magnitude == 0 {
-                        0
-                    } else {
-                        32 - magnitude.leading_zeros()
-                    } as usize;
-                    if category > 10 {
-                        valid = false;
-                        break;
+            let fh = &hist[natural];
+            let mut curve = Curve::new();
+            for (&source, entry) in fh
+                .flat_present
+                .iter()
+                .map(|s| (s, &fh.flat[usize::from(*s)]))
+                .chain(&fh.overflow)
+            {
+                curve.record(source, |new, category| {
+                    let error = i64::from(source) - 8 * i64::from(new);
+                    let err_sq = (error * error) as u64;
+                    solver::Total {
+                        pixel: i128::from(entry.weight * err_sq),
+                        tile: i128::from(entry.critical * err_sq),
+                        edge: 0,
+                        rate: entry.rate[category],
                     }
-                    let error = i32::from(source) - step * magnitude;
-                    let err_sq = u64::from((error * error) as u32);
-                    pixel += entry.weight * err_sq;
-                    tile += entry.critical * err_sq;
-                    bits += entry.rate[category];
-                }
-                if valid {
-                    for (&source, entry) in &fh.overflow {
-                        let magnitude = (i32::from(source) + half_step) / step;
-                        let category = if magnitude == 0 {
-                            0
-                        } else {
-                            32 - magnitude.leading_zeros()
-                        } as usize;
-                        if category > 10 {
-                            valid = false;
-                            break;
-                        }
-                        let error = i32::from(source) - step * magnitude;
-                        let err_sq = u64::from((error * error) as u32);
-                        pixel += entry.weight * err_sq;
-                        tile += entry.critical * err_sq;
-                        bits += entry.rate[category];
-                    }
-                }
-                if valid {
-                    let pixel = i128::from(pixel) - baseline[natural].0;
-                    points.push(Point {
-                        quantizer,
-                        retain: false,
-                        pixel,
-                        edge: pixel * eigen,
-                        tile: i128::from(tile) - baseline[natural].1,
-                        rate: bits,
-                    });
-                }
+                });
             }
+            points.extend(curve.points().map(|mut point| {
+                point.pixel -= baseline[natural].0;
+                point.edge = point.pixel * eigen;
+                point.tile -= baseline[natural].1;
+                point
+            }));
         }
         curves.push(solver::pareto(&points));
     }

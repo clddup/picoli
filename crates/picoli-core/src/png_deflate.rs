@@ -1,4 +1,4 @@
-//! One optional exact-pixel PNG recompression attempt at fixed libdeflate level12.
+//! One optional exact-pixel PNG recompression attempt at a size-dependent libdeflate level.
 //! Compression algorithms are provided by upstream C libdeflate via libdeflater.
 use crate::{
     Error, Reference,
@@ -6,27 +6,26 @@ use crate::{
     optimize::{Candidate, Parameters},
     quality::{self, Strength},
 };
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 // Optional-stage allowance for the fixed upstream context and scratch; this is
 // admission accounting, not an allocator or process memory ceiling.
 const BACKEND_ALLOWANCE: u64 = 32 * 1024 * 1024;
 
-struct Png {
+struct Png<'a> {
     chunks: Vec<([u8; 4], Range<usize>)>,
-    idat: Vec<u8>,
-    chunk_size: usize,
+    idat: Cow<'a, [u8]>,
     filtered_size: usize,
+    truecolor: Option<(usize, usize, usize)>,
 }
-fn parse(input: &[u8]) -> Result<Option<Png>, Error> {
+fn parse(input: &[u8]) -> Result<Option<Png<'_>>, Error> {
     if input.len() < 33 || input.get(..8) != Some(b"\x89PNG\r\n\x1a\n") {
         return Err(Error::Encoding(
             "PNG deflate finisher received invalid PNG".into(),
         ));
     }
     let mut chunks = Vec::new();
-    let mut idat = Vec::new();
-    let mut chunk_size = 1;
+    let mut idat: Cow<'_, [u8]> = Cow::Borrowed(&[]);
     let mut supported = true;
     let mut pos = 8usize;
     while pos + 12 <= input.len() {
@@ -48,8 +47,12 @@ fn parse(input: &[u8]) -> Result<Option<Png>, Error> {
             b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND" | b"pHYs" | b"sRGB" | b"gAMA"
         );
         if &kind == b"IDAT" {
-            idat.extend_from_slice(&input[pos + 8..end - 4]);
-            chunk_size = chunk_size.max(size);
+            let part = &input[pos + 8..end - 4];
+            if idat.is_empty() {
+                idat = Cow::Borrowed(part);
+            } else if !part.is_empty() {
+                idat.to_mut().extend_from_slice(part);
+            }
         }
         chunks.push((kind, pos..end));
         pos = end;
@@ -96,8 +99,9 @@ fn parse(input: &[u8]) -> Result<Option<Png>, Error> {
     Ok(Some(Png {
         chunks,
         idat,
-        chunk_size,
         filtered_size,
+        truecolor: (input[24] == 8 && matches!(input[25], 2 | 6))
+            .then_some((width, height, samples)),
     }))
 }
 fn add_idat(output: &mut Vec<u8>, bytes: &[u8]) {
@@ -112,12 +116,15 @@ fn add_idat(output: &mut Vec<u8>, bytes: &[u8]) {
 pub(crate) struct Trial {
     pub data: Vec<u8>,
     pub zlib_bytes: usize,
+    reused_stream: bool,
+    refiltered: bool,
 }
 #[cfg(test)]
 pub(crate) fn candidate(input: &[u8], budget: u64) -> Result<Option<Trial>, Error> {
     candidate_with_level(input, budget, 12)
 }
 
+#[cfg(test)]
 pub(crate) fn candidate_with_level(
     input: &[u8],
     budget: u64,
@@ -126,15 +133,30 @@ pub(crate) fn candidate_with_level(
     let Some(parsed) = parse(input)? else {
         return Ok(None);
     };
+    repack(input, parsed, budget, level_num)
+}
+
+fn repack(
+    input: &[u8],
+    parsed: Png<'_>,
+    budget: u64,
+    level_num: i32,
+) -> Result<Option<Trial>, Error> {
     if parsed.filtered_size as u64 > budget / 4 {
         return Ok(None);
     }
-    let filtered =
+    let mut filtered =
         miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&parsed.idat, parsed.filtered_size)
             .map_err(|e| Error::Encoding(e.to_string()))?;
     if filtered.len() != parsed.filtered_size {
         return Err(Error::Encoding("PNG filtered row length mismatch".into()));
     }
+    // The raw plane replaces the final compression buffer during pricing;
+    // both compressors are sequential within the backend allowance.
+    let refiltered = level_num == 10
+        && parsed.truecolor.is_some_and(|(width, height, bpp)| {
+            crate::png_rate::strips::refilter(&mut filtered, width, height, bpp).is_some()
+        });
     let level = libdeflater::CompressionLvl::new(level_num)
         .map_err(|e| Error::Encoding(format!("Invalid fixed deflate level: {e:?}")))?;
     let Some(mut compressor) = libdeflater::Compressor::try_new(level) else {
@@ -152,25 +174,27 @@ pub(crate) fn candidate_with_level(
     compressed.truncate(size);
     drop(compressor);
     drop(filtered);
-    let zlib_bytes = compressed.len();
+    // IDAT boundaries have no effect on DEFLATE history. Coalesce them even
+    // when the input zlib stream beats recompression, saving 12 B per boundary.
+    let reused_stream = parsed.idat.len() <= compressed.len();
+    let stream = if reused_stream {
+        parsed.idat.as_ref()
+    } else {
+        &compressed
+    };
+    let zlib_bytes = stream.len();
+    if zlib_bytes > i32::MAX as usize {
+        return Ok(None);
+    }
     let non_idat = parsed
         .chunks
         .iter()
         .filter(|c| &c.0 != b"IDAT")
         .map(|c| c.1.len())
         .sum::<usize>();
-    let capacity = compressed
-        .len()
+    let capacity = zlib_bytes
         .checked_add(non_idat)
-        .and_then(|n| {
-            n.checked_add(
-                compressed
-                    .len()
-                    .div_ceil(parsed.chunk_size)
-                    .checked_mul(12)?,
-            )
-        })
-        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(8 + 12))
         .ok_or_else(|| Error::Encoding("PNG output size overflow".into()))?;
     let mut data = Vec::with_capacity(capacity);
     data.extend_from_slice(&input[..8]);
@@ -178,16 +202,19 @@ pub(crate) fn candidate_with_level(
     for (kind, range) in parsed.chunks {
         if &kind == b"IDAT" {
             if !written {
-                for part in compressed.chunks(parsed.chunk_size) {
-                    add_idat(&mut data, part);
-                }
+                add_idat(&mut data, stream);
                 written = true;
             }
         } else {
             data.extend_from_slice(&input[range]);
         }
     }
-    Ok(Some(Trial { data, zlib_bytes }))
+    Ok(Some(Trial {
+        data,
+        zlib_bytes,
+        reused_stream,
+        refiltered,
+    }))
 }
 fn estimate(pixels: u64, source: u64, control: u64, retained: u64) -> Option<u64> {
     // Conservative optional-stage admission, not an allocator ceiling. Include
@@ -271,15 +298,15 @@ fn refine_impl(
     // Use level 12 up to 512 KiB (preserving full near-optimal compression on
     // icons, diagrams and screenshots), and level 10 above 512 KiB where level
     // 12 gets noticeably slower for negligible savings.
-    let level = match fixed_level {
-        Some(lvl) => lvl,
-        None => {
-            let parsed_len = parse(&winner.data)?.map_or(usize::MAX, |p| p.filtered_size);
-            if parsed_len <= 512 * 1024 { 12 } else { 10 }
-        }
+    let Some(parsed) = parse(&winner.data)? else {
+        return Ok(());
     };
-    let Some(trial) = candidate_with_level(&winner.data, analysis.memory_budget_bytes, level)?
-    else {
+    let level = fixed_level.unwrap_or(if parsed.filtered_size <= 512 * 1024 {
+        12
+    } else {
+        10
+    });
+    let Some(trial) = repack(&winner.data, parsed, analysis.memory_budget_bytes, level)? else {
         return Ok(());
     };
     if trial.data.len() >= winner.bytes {
@@ -290,6 +317,8 @@ fn refine_impl(
         crate::png_rate::verify_current(&before, &trial.data, analysis.memory_budget_bytes)?;
     }
     let policy = match level {
+        _ if trial.reused_stream => "idat_coalesced_v1",
+        10 if trial.refiltered => "libdeflate10_strips_v1",
         10 => "libdeflate10_v1",
         _ => "libdeflate12_v1",
     };

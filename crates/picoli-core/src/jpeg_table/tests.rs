@@ -77,6 +77,89 @@ fn coding() -> Coding {
     }
 }
 
+#[test]
+fn split_spectra_preserve_coefficients_pixels_and_payload_limits() {
+    let mut r = template(77, 53);
+    r.pixels = RgbImage::from_fn(77, 53, |x, y| {
+        Rgb([(3 * x + 11 * y) as u8, ((29 * x) ^ y) as u8, (x * y) as u8])
+    });
+    for sampling in [420, 422, 444] {
+        let limit = resources::payload(77, 53, sampling).unwrap();
+        for scans in [2, 4] {
+            let data = generated(&r, sampling, Coding { scans, ..coding() }, 0);
+            let old = coefficient_io::capture_generated(&data, &r, sampling, limit).unwrap();
+            let frame = coefficient_io::capture_spectrum(&data, &r, sampling, limit).unwrap();
+            assert_eq!(frame, old.frame);
+            assert!(coefficient_io::capture_spectrum(&data, &r, sampling, limit - 1).is_err());
+            for cuts in [[3, 21], [10, 42]] {
+                let (encoded, _) = coefficient_io::serialize_layout(
+                    &r,
+                    &frame,
+                    coding(),
+                    data.len() + 1024,
+                    Some(cuts),
+                )
+                .unwrap()
+                .unwrap();
+                let new = coefficient_io::capture_generated(&encoded, &r, sampling, limit).unwrap();
+                assert_eq!(new.frame, frame);
+                assert_eq!(new.pixels, old.pixels);
+                assert!(
+                    coefficient_io::serialize_layout(
+                        &r,
+                        &frame,
+                        coding(),
+                        encoded.len() - 1,
+                        Some(cuts)
+                    )
+                    .unwrap()
+                    .is_none()
+                );
+            }
+            for cuts in [[1, 2], [3, 3], [5, 4], [10, 64]] {
+                assert!(
+                    coefficient_io::serialize_layout(
+                        &r,
+                        &frame,
+                        coding(),
+                        data.len() + 1024,
+                        Some(cuts)
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn split_luma_adds_only_strict_winners_and_never_rewrites_originals() {
+    let r = template(129, 89);
+    let a = Analysis::for_reference(&r, crate::resources::DEFAULT_MEMORY_BYTES).unwrap();
+    for scans in [2, 4] {
+        let config = Coding { scans, ..coding() };
+        let data = generated(&r, 420, config, 0);
+        let mut cs = vec![candidate(&r, &a, data.clone(), 420, config, 0)];
+        let finish =
+            |cs: &mut Vec<Candidate>| split_luma(&data, &r, &a, cs, Strength::default()).unwrap();
+        finish(&mut cs);
+        finish(&mut cs);
+        assert_eq!(cs[0].data, data);
+        assert_eq!(cs.len(), if scans == 4 { 2 } else { 1 });
+        if let Some(new) = cs.get(1) {
+            assert!(new.bytes < data.len());
+            assert_eq!(new.format(), "jpeg");
+            assert!(matches!(new.parameters, Parameters::JpegSplitLuma { .. }));
+        }
+        cs.truncate(1);
+        cs[0].parameters = Parameters::Original {
+            source_format: "jpeg",
+        };
+        finish(&mut cs);
+        assert_eq!(cs.len(), 1);
+    }
+}
+
 // Frozen v80 stage ordering/math/selection oracle, without its diagnostic-only
 // worst-case admission gate or cloned diagnostic outputs. Uses unbounded IO and
 // the frozen unbounded model entry point, independently of product admission.

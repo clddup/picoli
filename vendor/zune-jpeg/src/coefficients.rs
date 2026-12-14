@@ -93,6 +93,22 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.coefficient_capture.saved.take()
     }
 
+    /// Strict progressive entropy decode with the same payload limit as
+    /// `set_save_coefficients`. No IDCT, upsampling or RGB output is requested.
+    pub fn decode_progressive_coefficients(
+        mut self,
+        limit_bytes: usize,
+    ) -> Result<QuantizedCoefficients, DecodeErrors> {
+        self.set_save_coefficients(limit_bytes);
+        self.decode_headers()?;
+        if !self.is_progressive || limit_bytes == 0 || !self.options.strict_mode() {
+            return Err(capture_error());
+        }
+        let result = self.decode_mcu_ycbcr_progressive(None);
+        self.coefficient_capture.finish(result)?;
+        self.take_coefficients().ok_or_else(capture_error)
+    }
+
     /// Called after setup_component_params, before grayscale normalization.
     pub(crate) fn begin_coefficient_capture(&mut self) -> Result<(), DecodeErrors> {
         if self.coefficient_capture.limit == 0 {

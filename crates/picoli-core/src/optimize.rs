@@ -44,6 +44,17 @@ pub enum Parameters {
         step: u8,
         filter: &'static str,
     },
+    JpegSplitLuma {
+        control: Box<Parameters>,
+        /// Exclusive zigzag endpoints of the first two luma AC bands.
+        /// Chroma uses one AC band per component; DC scans are unchanged.
+        cuts: [u8; 2],
+    },
+    JpegSuccessiveLuma {
+        control: Box<Parameters>,
+        /// Luma AC bands 1..6 and 6..64 followed by this many refinement scans.
+        bits: u8,
+    },
     JpegChromaRefined {
         control: Box<Parameters>,
         policy: &'static str,
@@ -94,6 +105,8 @@ impl Candidate {
     pub fn format(&self) -> &'static str {
         match self.parameters {
             Parameters::Jpeg { .. }
+            | Parameters::JpegSplitLuma { .. }
+            | Parameters::JpegSuccessiveLuma { .. }
             | Parameters::JpegTableAllocated { .. }
             | Parameters::JpegChromaRefined { .. } => "jpeg",
             Parameters::Original { source_format } => source_format,

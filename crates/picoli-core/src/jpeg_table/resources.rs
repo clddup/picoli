@@ -65,7 +65,9 @@ pub(super) fn parameter_heap(parameters: &Parameters) -> Option<u64> {
                 (rewritten_frequencies.capacity() as u64).checked_mul(size_of::<usize>() as u64)?,
             )?
             .checked_add(parameter_heap(control)?),
-        Parameters::JpegChromaRefined { control, .. } => {
+        Parameters::JpegChromaRefined { control, .. }
+        | Parameters::JpegSuccessiveLuma { control, .. }
+        | Parameters::JpegSplitLuma { control, .. } => {
             (size_of::<Parameters>() as u64).checked_add(parameter_heap(control)?)
         }
         _ => Some(0),
@@ -129,6 +131,8 @@ fn preflight_model(
     let blocks = u64::from(width)
         .div_ceil(8)
         .checked_mul(u64::from(height).div_ceil(8))?;
+    // Split-luma serialization reuses this reservation for its bounded
+    // trial stream; no raw FDCT block vector is live during that pass.
     let raw_fdct = blocks.checked_mul(128)?;
     // The writer emits no display metadata. Attaching metadata can remove a
     // generated JFIF (18 bytes); 32 bytes slack preserves every smaller full JPEG.
@@ -182,8 +186,9 @@ fn preflight_model(
         .checked_add(MAP_ROOT_BYTES)?
         .checked_add(FIXED_SCRATCH)?;
     // Leave v81 fixed/entry arithmetic EXACT for its original prefix admission.
-    // Coupled repair adds 8B/pixel factors, 8B/pixel joint field and a16B cache
-    // per actual luma block. A projected map node has larger signed-key moments:
+    // Retain the original 16B/block scratch reserve after fusing the commit pass
+    // so the optimization cannot change admission. Coupled repair also needs
+    // 8B/pixel factors, 8B/pixel joint field and larger signed-key moments:
     // reserve an extra1KiB per root, in addition to576B per dynamic new key.
     let (fixed, entry_bytes, max_entries) = if coupled {
         (

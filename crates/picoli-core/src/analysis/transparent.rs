@@ -1,5 +1,7 @@
 //! Fuse the unchanged black/gray/white proxy scores into one pixel traversal.
-//! All three backgrounds retain separate integer accumulators and hard bounds.
+//! White adds exactly 255-alpha to each black luma, so its residual and
+//! every gradient of that residual are identical to black's. Chroma is
+//! background independent. Only gray needs a second set of accumulators.
 use super::{Analysis, Score, color};
 use crate::{Error, quality::Limits};
 use image::{GrayImage, RgbImage};
@@ -11,13 +13,13 @@ pub(crate) struct TransparentScorer<'a> {
     w: usize,
     h: usize,
     tile_width: usize,
-    tiles: Vec<([u64; 3], u64)>,
-    pixel_error: [u64; 3],
-    edge_error: [u64; 3],
+    tiles: Vec<([u64; 2], u64)>,
+    pixel_error: [u64; 2],
+    edge_error: [u64; 2],
     total_weight: u64,
     final_weight: u64,
-    previous_row: Vec<[i32; 3]>,
-    left: [i32; 3],
+    previous_row: Vec<[i32; 2]>,
+    left: [i32; 2],
     x: usize,
     y: usize,
 }
@@ -50,13 +52,13 @@ impl<'a> TransparentScorer<'a> {
             w,
             h,
             tile_width,
-            tiles: vec![([0u64; 3], 0u64); tile_width * h.div_ceil(16)],
-            pixel_error: [0; 3],
-            edge_error: [0; 3],
+            tiles: vec![([0u64; 2], 0u64); tile_width * h.div_ceil(16)],
+            pixel_error: [0; 2],
+            edge_error: [0; 2],
             total_weight: 0,
             final_weight,
-            previous_row: vec![[0; 3]; w],
-            left: [0; 3],
+            previous_row: vec![[0; 2]; w],
+            left: [0; 2],
             x: 0,
             y: 0,
         }
@@ -68,24 +70,28 @@ impl<'a> TransparentScorer<'a> {
         let y = self.y;
         let i = y * self.w + x;
         let a = i32::from(self.alpha.as_raw()[i]);
-        let reference = self.analysis.colors.at(i);
-        let c = color(rgb);
-        // Chroma composition is background-independent in the frozen
-        // integer proxy. Preserve signed division toward zero exactly.
-        let co = i64::from(reference[1] * a / 255 - c[1] * a / 255);
-        let cg = i64::from(reference[2] * a / 255 - c[2] * a / 255);
-        let chroma_error = (co * co + cg * cg) as u64;
-        let ref_numerator = reference[0] * a + 127;
-        let c_numerator = c[0] * a + 127;
-        let black_ref = ref_numerator / 255;
-        let black_c = c_numerator / 255;
-        let gray_offset = 128 * (255 - a);
-        // White adds the exact integer 255-a to black on BOTH sides.
-        let residual = [
-            black_ref - black_c,
-            (ref_numerator + gray_offset) / 255 - (c_numerator + gray_offset) / 255,
-            (black_ref + 255 - a) - (black_c + 255 - a),
-        ];
+        let (residual, chroma_error) = if a == 0 {
+            ([0; 2], 0)
+        } else {
+            let reference = self.analysis.colors.at(i);
+            let c = color(rgb);
+            if a == 255 {
+                let co = reference[1] - c[1];
+                let cg = reference[2] - c[2];
+                ([reference[0] - c[0]; 2], (co * co + cg * cg) as u64)
+            } else {
+                // Preserve signed division toward zero on each side separately.
+                let co = reference[1] * a / 255 - c[1] * a / 255;
+                let cg = reference[2] * a / 255 - c[2] * a / 255;
+                let r = reference[0] * a + 127;
+                let v = c[0] * a + 127;
+                let gray = 128 * (255 - a);
+                (
+                    [r / 255 - v / 255, (r + gray) / 255 - (v + gray) / 255],
+                    (co * co + cg * cg) as u64,
+                )
+            }
+        };
         let weight = u64::from(self.analysis.weights[i]);
         self.total_weight += weight;
         let tile = &mut self.tiles[(y / 16) * self.tile_width + x / 16];
@@ -113,7 +119,7 @@ impl<'a> TransparentScorer<'a> {
             return true;
         }
         self.x = 0;
-        self.left = [0; 3];
+        self.left = [0; 2];
         if let Some(limits) = self.limits {
             if self.pixel_error.iter().zip(self.edge_error).any(|(&p, e)| {
                 p as f64 / self.final_weight as f64 > limits.pixel
@@ -168,6 +174,12 @@ impl<'a> TransparentScorer<'a> {
 }
 
 impl Analysis {
+    pub(crate) fn transparent_scorer(&self, limits: Limits) -> Option<TransparentScorer<'_>> {
+        self.alpha
+            .as_ref()
+            .map(|alpha| TransparentScorer::new(self, alpha, Some(limits)))
+    }
+
     pub(super) fn score_transparent_fused(
         &self,
         candidate: &RgbImage,

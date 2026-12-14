@@ -223,7 +223,7 @@ pub(crate) fn candidate(
 }
 
 pub(crate) struct PreparedSampling {
-    sampling: u16,
+    pub(crate) sampling: u16,
     fdct: jpeg_encoder::PreparedFdct,
     reconstructor: zune_jpeg::StreamReconstructor,
     coeffs: [Vec<i16>; 3],

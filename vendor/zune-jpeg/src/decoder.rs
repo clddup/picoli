@@ -852,7 +852,7 @@ where
         let out = &mut out[0..out_len];
 
         let result = if self.is_progressive {
-            self.decode_mcu_ycbcr_progressive(out)
+            self.decode_mcu_ycbcr_progressive(Some(out))
         } else {
             self.decode_mcu_ycbcr_baseline(out)
         };

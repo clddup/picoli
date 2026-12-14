@@ -20,7 +20,7 @@ The `set_progressive_scan_huffman` option is disabled by default and requires pr
 
 This is a standard JPEG capability, independently implemented here. The research comparator's `encode.rs` documents per-scan AC tables matching C MozJPEG; see <https://github.com/imazen/mozjpeg-rs>. That crate is not a product dependency, and its implementation was not copied. Tests compare exact reconstructed pixels for multiple patterns, sampling modes, scan counts and restart intervals, including repeated restart-marker numbering. Incompatible options are explicit errors.
 
-The product compares the existing two- and four-scan layouts only after selecting its original JPEG quantization and sampling parameters. It retains at most the smallest strictly smaller, pixel-identical alternative. No quality limits are relaxed, no input pixels are filtered or resized, and display metadata is still attached by the core.
+The product compares the existing two- and four-scan layouts after selecting JPEG quantization and sampling parameters. After coefficient refinement, `encode_quantized_split_luma` can write three luma AC bands and one AC band per chroma component, using validated zigzag cuts. `encode_quantized_adaptive_luma` compares that split against initial luma AC bands 1–5 and 6–63 followed by one or two successive approximation scans. It counts the original stream exactly, bounds the alternative writer, and keeps the original split on ties, scratch exhaustion or restart intervals. The entropy walkers skip zero runs with a nonzero mask (SIMD128 on WebAssembly). Only strictly smaller, pixel-identical alternatives are retained. The core still attaches display metadata.
 
 ## Opt-in integer AC coefficient rate-distortion optimization
 

@@ -64,7 +64,6 @@ pub(super) fn run(args: Args) -> Result<(), Box<dyn Error>> {
         quality::preserve_png_density(&source, &mut candidate)?;
         results.push(candidate);
     }
-    let pixels = u64::from(reference.pixels.width()) * u64::from(reference.pixels.height());
     if reference.source_format == "jpeg" {
         quality::refine_jpeg_scan_huffman_candidates(
             &reference,
@@ -72,27 +71,7 @@ pub(super) fn run(args: Args) -> Result<(), Box<dyn Error>> {
             &mut results,
             strength,
         )?;
-        quality::refine_jpeg_table_fast(&source, &reference, &analysis, &mut results, strength)?;
-        let winner_sampling =
-            quality::best(results.iter(), strength).and_then(|c| match &c.parameters {
-                optimize::Parameters::Jpeg { sampling, .. } => Some(*sampling),
-                optimize::Parameters::JpegTableAllocated { control, .. } => {
-                    match control.as_ref() {
-                        optimize::Parameters::Jpeg { sampling, .. } => Some(*sampling),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            });
-        if winner_sampling != Some(420) && pixels <= 2_500_000 {
-            quality::refine_jpeg_chroma_fast(
-                &source,
-                &reference,
-                &analysis,
-                &mut results,
-                strength,
-            )?;
-        }
+        quality::finish_jpeg_candidates(&source, &reference, &analysis, &mut results, strength)?;
     } else {
         quality::finish_png_candidates(&source, &reference, &analysis, &mut results, strength)?;
     }

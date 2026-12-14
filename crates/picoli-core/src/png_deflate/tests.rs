@@ -48,6 +48,48 @@ fn fixture(width: u32, height: u32, depth: u8, color: u8) -> Vec<u8> {
     out
 }
 #[test]
+fn single_idat_is_borrowed_and_split_chunks_reassemble_exactly() {
+    let input = fixture(19, 17, 8, 6);
+    let parsed = parse(&input).unwrap().unwrap();
+    assert!(matches!(parsed.idat, Cow::Borrowed(_)));
+    let mut split = Vec::from(&input[..8]);
+    for (kind, range) in parsed.chunks {
+        if &kind == b"IDAT" {
+            put(&mut split, b"IDAT", &[]);
+            for piece in parsed.idat.chunks(101) {
+                put(&mut split, b"IDAT", piece);
+            }
+        } else {
+            split.extend_from_slice(&input[range]);
+        }
+    }
+    let joined = parse(&split).unwrap().unwrap();
+    assert!(matches!(joined.idat, Cow::Owned(_)));
+    assert_eq!(parsed.idat, joined.idat);
+    let packed = candidate(&split, 128 * 1024 * 1024).unwrap().unwrap();
+    let control = candidate(&input, 128 * 1024 * 1024).unwrap().unwrap();
+    assert_eq!(packed.data, control.data);
+
+    // Split an already optimized stream; another equal-size deflate is not
+    // needed to profit from merging, including zero-length IDATs.
+    let parsed = parse(&packed.data).unwrap().unwrap();
+    let mut split = Vec::from(&packed.data[..8]);
+    for (kind, range) in parsed.chunks {
+        if &kind == b"IDAT" {
+            put(&mut split, b"IDAT", &parsed.idat[..1]);
+            put(&mut split, b"IDAT", &[]);
+            put(&mut split, b"IDAT", &parsed.idat[1..]);
+        } else {
+            split.extend_from_slice(&packed.data[range]);
+        }
+    }
+    let merged = candidate(&split, 128 * 1024 * 1024).unwrap().unwrap();
+    assert!(merged.reused_stream);
+    assert_eq!(merged.data.len() + 24, split.len());
+    assert_eq!(merged.data, packed.data);
+}
+
+#[test]
 fn exact_expanded_pixels_filters_and_metadata_for_all_supported_types() {
     for (width, height) in [(17, 19), (1, 257), (257, 1)] {
         for (depth, color) in [

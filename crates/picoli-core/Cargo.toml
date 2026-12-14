@@ -25,4 +25,4 @@ libdeflater = "=1.25.2"
 libdeflater = { version = "=1.25.2", features = ["freestanding"] }
 
 [dev-dependencies]
-libdeflate-sys = "=1.25.2"
+libdeflate-sys = "=1.27.0"

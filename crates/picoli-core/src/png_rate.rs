@@ -7,6 +7,7 @@ use miniz_oxide::deflate::core::{
 use std::io::Cursor;
 mod finish;
 mod streamed;
+pub(crate) mod strips;
 pub(crate) use finish::refine;
 pub(crate) fn verify_current(
     reference: &crate::Reference,

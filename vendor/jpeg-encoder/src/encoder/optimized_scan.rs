@@ -8,6 +8,9 @@ use crate::{
 };
 #[cfg(feature = "experimental-coefficients")]
 use alloc::vec::Vec;
+#[cfg(feature = "experimental-coefficients")]
+pub(super) mod successive;
+
 pub(super) fn write_band<W: JfifWrite>(
     writer: &mut JfifWriter<W>,
     component: &Component,
@@ -16,9 +19,21 @@ pub(super) fn write_band<W: JfifWrite>(
     end: usize,
     restart: u16,
 ) -> Result<(), EncodingError> {
+    write_initial_band(writer, component, blocks, start, end, restart, 0)
+}
+
+fn write_initial_band<W: JfifWrite>(
+    writer: &mut JfifWriter<W>,
+    component: &Component,
+    blocks: &[AlignedBlock],
+    start: usize,
+    end: usize,
+    restart: u16,
+    low: u8,
+) -> Result<(), EncodingError> {
     let mut frequencies = [0u32; 257];
     frequencies[256] = 1;
-    progressive::ac_events(blocks, start, end, restart, |event| {
+    progressive::initial_ac_events(blocks, start, end, restart, low, |event| {
         if let AcEvent::Symbol { symbol, .. } = event {
             frequencies[usize::from(symbol)] += 1;
         }
@@ -27,8 +42,8 @@ pub(super) fn write_band<W: JfifWrite>(
     .unwrap_or_else(|never| match never {});
     let table = HuffmanTable::new_optimized(frequencies);
     writer.write_huffman_segment(CodingClass::Ac, component.ac_huffman_table, &table)?;
-    writer.write_scan_header(&[component], Some((start as u8, end as u8 - 1)))?;
-    progressive::ac_events(blocks, start, end, restart, |event| match event {
+    writer.write_scan_header_at(&[component], Some((start as u8, end as u8 - 1)), 0, low)?;
+    progressive::initial_ac_events(blocks, start, end, restart, low, |event| match event {
         AcEvent::Symbol {
             symbol,
             value,

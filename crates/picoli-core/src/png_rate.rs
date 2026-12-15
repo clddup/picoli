@@ -198,7 +198,7 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
         c
     }
 }
-fn filtered_rows_into(
+pub(crate) fn filtered_rows_into(
     raw: &[u8],
     original: &[u8],
     stride: usize,

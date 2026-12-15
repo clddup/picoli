@@ -1608,7 +1608,7 @@ fn best_filtered(
     best.ok_or(Error::Encoding("no PNG filter candidates".into()))
 }
 
-fn encode_data(
+pub(crate) fn encode_data(
     data: &[u8],
     width: u32,
     height: u32,

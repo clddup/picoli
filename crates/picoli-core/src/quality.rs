@@ -1062,29 +1062,42 @@ pub fn compress_with_policy(
             best_png_bytes = Some(best_png_bytes.map_or(c.bytes, |b| b.min(c.bytes)));
             candidates.push(c);
         }
-        if let Some(mut c) =
-            predictive::search_bounded_with_target(&reference, &analysis, limits, best_png_bytes)?
+        if best_png_bytes.is_none()
+            && (65_536..=1_048_576).contains(&pixels)
+            && hist.bin_count() <= 256
+            && let Some(mut c) = predictive::mono(&reference, &analysis, limits)?
+            && c.bytes < source.len()
         {
             preserve_png_density(source, &mut c)?;
-            best_png_bytes = Some(best_png_bytes.map_or(c.bytes, |b| b.min(c.bytes)));
             candidates.push(c);
-        }
-        // Defer full lossless re-encode unless the image is small, low-color,
-        // or lossy candidates did not beat the input file.
-        if pixels <= 262_144
-            || hist.bin_count() <= 256
-            || best_png_bytes.is_none_or(|b| b >= source.len())
-        {
-            let data = crate::encode_png_lossless(&reference)?;
-            let mut c = Candidate {
-                id: "png-lossless".into(),
-                parameters: Parameters::PngLossless,
-                bytes: data.len(),
-                data,
-                score: analysis.self_score(),
-            };
-            preserve_png_density(source, &mut c)?;
-            candidates.push(c);
+        } else {
+            if let Some(mut c) = predictive::search_bounded_with_target(
+                &reference,
+                &analysis,
+                limits,
+                best_png_bytes,
+            )? {
+                preserve_png_density(source, &mut c)?;
+                best_png_bytes = Some(best_png_bytes.map_or(c.bytes, |b| b.min(c.bytes)));
+                candidates.push(c);
+            }
+            // Defer full lossless re-encode unless the image is small, low-color,
+            // or lossy candidates did not beat the input file.
+            if pixels <= 262_144
+                || hist.bin_count() <= 256
+                || best_png_bytes.is_none_or(|b| b >= source.len())
+            {
+                let data = crate::encode_png_lossless(&reference)?;
+                let mut c = Candidate {
+                    id: "png-lossless".into(),
+                    parameters: Parameters::PngLossless,
+                    bytes: data.len(),
+                    data,
+                    score: analysis.self_score(),
+                };
+                preserve_png_density(source, &mut c)?;
+                candidates.push(c);
+            }
         }
     }
     if reference.source_format == "jpeg" {

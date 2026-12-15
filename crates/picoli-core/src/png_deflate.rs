@@ -16,6 +16,7 @@ struct Png<'a> {
     chunks: Vec<([u8; 4], Range<usize>)>,
     idat: Cow<'a, [u8]>,
     filtered_size: usize,
+    indexed: Option<(usize, usize)>,
     truecolor: Option<(usize, usize, usize)>,
 }
 fn parse(input: &[u8]) -> Result<Option<Png<'_>>, Error> {
@@ -100,24 +101,26 @@ fn parse(input: &[u8]) -> Result<Option<Png<'_>>, Error> {
         chunks,
         idat,
         filtered_size,
+        indexed: (input[24..26] == [8, 3]).then_some((width, height)),
         truecolor: (input[24] == 8 && matches!(input[25], 2 | 6))
             .then_some((width, height, samples)),
     }))
 }
-fn add_idat(output: &mut Vec<u8>, bytes: &[u8]) {
+fn add_chunk(output: &mut Vec<u8>, kind: &[u8; 4], bytes: &[u8]) {
     output.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-    output.extend_from_slice(b"IDAT");
+    output.extend_from_slice(kind);
     output.extend_from_slice(bytes);
     let mut crc = crc32fast::Hasher::new();
-    crc.update(b"IDAT");
+    crc.update(kind);
     crc.update(bytes);
     output.extend_from_slice(&crc.finalize().to_be_bytes());
 }
 pub(crate) struct Trial {
     pub data: Vec<u8>,
     pub zlib_bytes: usize,
+    #[cfg(test)]
     reused_stream: bool,
-    refiltered: bool,
+    policy: &'static str,
 }
 #[cfg(test)]
 pub(crate) fn candidate(input: &[u8], budget: u64) -> Result<Option<Trial>, Error> {
@@ -157,6 +160,23 @@ fn repack(
         && parsed.truecolor.is_some_and(|(width, height, bpp)| {
             crate::png_rate::strips::refilter(&mut filtered, width, height, bpp).is_some()
         });
+    // Index changes must never detach a transparency table from its palette.
+    // The bounded graph and row scratch are released before final compression.
+    let palette = if level_num == 12
+        && let Some((width, height)) = parsed.indexed
+        && !parsed.chunks.iter().any(|c| &c.0 == b"tRNS")
+        && let Some((_, range)) = parsed.chunks.iter().find(|c| &c.0 == b"PLTE")
+    {
+        crate::png_rate::graph::adapt(
+            &mut filtered,
+            width,
+            height,
+            &input[range.start + 8..range.end - 4],
+        )
+    } else {
+        None
+    };
+    let level_num = palette.as_ref().map_or(level_num, |p| p.1);
     let level = libdeflater::CompressionLvl::new(level_num)
         .map_err(|e| Error::Encoding(format!("Invalid fixed deflate level: {e:?}")))?;
     let Some(mut compressor) = libdeflater::Compressor::try_new(level) else {
@@ -202,18 +222,32 @@ fn repack(
     for (kind, range) in parsed.chunks {
         if &kind == b"IDAT" {
             if !written {
-                add_idat(&mut data, stream);
+                add_chunk(&mut data, b"IDAT", stream);
                 written = true;
             }
+        } else if &kind == b"PLTE"
+            && !reused_stream
+            && let Some((rgb, _)) = &palette
+        {
+            add_chunk(&mut data, b"PLTE", rgb);
         } else {
             data.extend_from_slice(&input[range]);
         }
     }
+    let policy = match level_num {
+        _ if reused_stream => "idat_coalesced_v1",
+        10 if palette.is_some() => "libdeflate10_graph_v1",
+        11 if palette.is_some() => "libdeflate11_graph_v1",
+        10 if refiltered => "libdeflate10_strips_v1",
+        10 => "libdeflate10_v1",
+        _ => "libdeflate12_v1",
+    };
     Ok(Some(Trial {
         data,
         zlib_bytes,
+        #[cfg(test)]
         reused_stream,
-        refiltered,
+        policy,
     }))
 }
 fn estimate(pixels: u64, source: u64, control: u64, retained: u64) -> Option<u64> {
@@ -316,16 +350,10 @@ fn refine_impl(
         let before = crate::decode_with_budget(&winner.data, analysis.memory_budget_bytes)?;
         crate::png_rate::verify_current(&before, &trial.data, analysis.memory_budget_bytes)?;
     }
-    let policy = match level {
-        _ if trial.reused_stream => "idat_coalesced_v1",
-        10 if trial.refiltered => "libdeflate10_strips_v1",
-        10 => "libdeflate10_v1",
-        _ => "libdeflate12_v1",
-    };
     candidates.push(Candidate {
         id: format!("{}-deflate-packed", winner.id),
         parameters: Parameters::PngDeflatePacked {
-            policy,
+            policy: trial.policy,
             zlib_bytes: trial.zlib_bytes,
         },
         bytes: trial.data.len(),

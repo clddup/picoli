@@ -167,6 +167,102 @@ fn has_ramp(src: &RgbImage) -> bool {
     false
 }
 
+#[inline(always)]
+fn pixel(p: &[u8], i: usize) -> [u8; 3] {
+    [p[i], p[i + 1], p[i + 2]]
+}
+#[inline(always)]
+fn hits(a: [u8; 3], b: [u8; 3]) -> i32 {
+    let n = i32::from(a[0] == b[0]) + i32::from(a[1] == b[1]) + i32::from(a[2] == b[2]);
+    n + 3 * i32::from(n == 3)
+}
+
+// At half-step ties only, prefer repeated colors and correlated RGB residuals.
+// Mirroring a channel about the source preserves its absolute error. Keep
+// exact corrections, saturated channels and already uniform neighbors intact.
+pub(super) fn local(src: &[u8], p: &mut [u8], w: usize, h: usize) -> bool {
+    let weight = 3;
+    let mut changed = false;
+    let stride = w * 3;
+    if w < 3 || h < 3 {
+        return false;
+    }
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let i = y * stride + 3 * x;
+            let s = pixel(src, i);
+            let mut mask = usize::from(s[0] & 7 == 4 && s[0] < 252)
+                + 2 * usize::from(s[1] & 7 == 4 && s[1] < 252)
+                + 4 * usize::from(s[2] & 7 == 4 && s[2] < 252);
+            if mask == 0 {
+                continue;
+            }
+            let orig = pixel(p, i);
+            for c in 0..3 {
+                if orig[c].abs_diff(s[c]) != 4 {
+                    mask &= !(1 << c);
+                }
+            }
+            if mask == 0 {
+                continue;
+            }
+
+            let target = crate::analysis::color(s);
+            let error = crate::analysis::distance(target, crate::analysis::color(orig));
+            let mut best = (0, orig);
+            let mut subset = mask;
+            while subset != 0 {
+                let mut q = orig;
+                for j in 0..3 {
+                    if subset & (1 << j) != 0 {
+                        q[j] = s[j].wrapping_mul(2).wrapping_sub(q[j]);
+                    }
+                }
+                if crate::analysis::distance(target, crate::analysis::color(q)) <= error {
+                    let a = pixel(p, i - 3);
+                    let b = pixel(p, i - stride);
+                    let c = pixel(p, i + 3);
+                    let d = pixel(p, i + stride);
+                    let score = |q| hits(a, q) + hits(b, q) + hits(c, q) + hits(d, q);
+                    if best.1 == orig
+                        && ((a == orig && pixel(src, i - 3) == s)
+                            || (b == orig && pixel(src, i - stride) == s)
+                            || (c == orig && pixel(src, i + 3) == s)
+                            || (d == orig && pixel(src, i + stride) == s))
+                    {
+                        break;
+                    }
+                    let mut corr = 0;
+                    for channel in 0..3 {
+                        if q[channel] != orig[channel] {
+                            let j = i + channel;
+                            let e = i32::from(a[channel])
+                                + i32::from(b[channel])
+                                + i32::from(c[channel])
+                                + i32::from(d[channel])
+                                - i32::from(src[j - 3])
+                                - i32::from(src[j - stride])
+                                - i32::from(src[j + 3])
+                                - i32::from(src[j + stride]);
+                            corr += if q[channel] > orig[channel] { e } else { -e };
+                        }
+                    }
+                    let value = (score(q) - score(orig)) * weight + corr * 4;
+                    if value > best.0 {
+                        best = (value, q);
+                    }
+                }
+                subset = (subset - 1) & mask;
+            }
+            if best.1 != orig {
+                p[i..i + 3].copy_from_slice(&best.1);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +275,34 @@ mod tests {
             source_format: "png",
             jpeg_metadata: Default::default(),
         }
+    }
+
+    #[test]
+    fn local_ties_preserve_channel_errors_and_uniform_regions() {
+        let mut seed = 13u32;
+        let source = reference(RgbImage::from_fn(64, 64, |_, _| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let [_, r, g, b] = seed.to_le_bytes();
+            Rgb([r, g, b])
+        }));
+        let old = grid(&source);
+        let mut new = old.clone();
+        assert!(local(source.pixels.as_raw(), new.as_mut(), 64, 64));
+        let src = source.pixels.as_raw();
+        for i in (0..src.len()).step_by(3) {
+            let s = pixel(src, i);
+            let a = pixel(old.as_raw(), i);
+            let b = pixel(new.as_raw(), i);
+            for k in 0..3 {
+                assert_eq!(s[k].abs_diff(a[k]), s[k].abs_diff(b[k]));
+            }
+            let error =
+                |p| crate::analysis::distance(crate::analysis::color(s), crate::analysis::color(p));
+            assert!(error(b) <= error(a));
+        }
+        let flat = reference(RgbImage::from_pixel(8, 8, Rgb([124, 124, 124])));
+        let mut mapped = grid(&flat);
+        assert!(!local(flat.pixels.as_raw(), mapped.as_mut(), 8, 8));
     }
 
     #[test]

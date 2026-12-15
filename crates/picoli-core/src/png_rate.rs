@@ -6,6 +6,7 @@ use miniz_oxide::deflate::core::{
 };
 use std::io::Cursor;
 mod finish;
+pub(crate) mod graph;
 mod streamed;
 pub(crate) mod strips;
 pub(crate) use finish::refine;
@@ -112,7 +113,14 @@ fn unfilter_scanlines(
     height: usize,
     bpp: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut raw = vec![0u8; stride * height];
+    let len = stride.checked_mul(height).ok_or("PNG plane overflow")?;
+    if len.checked_add(height) != Some(filtered.len()) {
+        return Err("PNG scanline size mismatch".into());
+    }
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(len)
+        .map_err(|_| "PNG plane allocation failed")?;
+    raw.resize(len, 0u8);
     for y in 0..height {
         let src = &filtered[y * (stride + 1)..(y + 1) * (stride + 1)];
         let filter = src[0];

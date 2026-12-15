@@ -48,6 +48,45 @@ fn fixture(width: u32, height: u32, depth: u8, color: u8) -> Vec<u8> {
     out
 }
 #[test]
+fn indexed_graph_keeps_palette_and_stream_in_sync_and_skips_transparency() {
+    // Shuffle the palette indices of a random walk so neighboring colors
+    // are predictably related but the original stream is hard to compress.
+    let template = fixture(512, 320, 8, 3);
+    let mut rows = vec![0; 513 * 320];
+    let mut seed = 17u32;
+    let mut index = 0u8;
+    for row in rows.chunks_exact_mut(513) {
+        for v in &mut row[1..] {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            index = index.wrapping_add((seed >> 30) as u8).wrapping_sub(1);
+            *v = index.reverse_bits();
+        }
+    }
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(&rows, 0);
+    let mut input = Vec::from(&template[..8]);
+    let mut opaque = input.clone();
+    for (kind, range) in parse(&template).unwrap().unwrap().chunks {
+        if &kind == b"IDAT" {
+            put(&mut input, b"IDAT", &packed);
+            put(&mut opaque, b"IDAT", &packed);
+        } else {
+            input.extend_from_slice(&template[range.clone()]);
+            if &kind != b"tRNS" {
+                opaque.extend_from_slice(&template[range]);
+            }
+        }
+    }
+    for (bytes, reordered) in [(&opaque, true), (&input, false)] {
+        let trial = candidate(bytes, 128 << 20).unwrap().unwrap();
+        assert_eq!(trial.policy.contains("_graph_"), reordered);
+        let before = crate::decode_baseline(bytes).unwrap();
+        crate::png_rate::verify_current(&before, &trial.data, 128 << 20).unwrap();
+        let after = parse(&trial.data).unwrap().unwrap();
+        assert!(after.chunks.iter().any(|c| &c.0 == b"pHYs"));
+    }
+}
+
+#[test]
 fn single_idat_is_borrowed_and_split_chunks_reassemble_exactly() {
     let input = fixture(19, 17, 8, 6);
     let parsed = parse(&input).unwrap().unwrap();

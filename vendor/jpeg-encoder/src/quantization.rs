@@ -330,10 +330,8 @@ impl QuantizationTable {
                 let c_lo = i32x4(c[0], c[1], c[2], c[3]);
                 let c_hi = i32x4(c[4], c[5], c[6], c[7]);
 
-                let prod_lo =
-                    i32x4_shr(i32x4_mul(i32x4_add(i32x4_abs(v_lo), c_lo), r_lo), SHIFT);
-                let prod_hi =
-                    i32x4_shr(i32x4_mul(i32x4_add(i32x4_abs(v_hi), c_hi), r_hi), SHIFT);
+                let prod_lo = i32x4_shr(i32x4_mul(i32x4_add(i32x4_abs(v_lo), c_lo), r_lo), SHIFT);
+                let prod_hi = i32x4_shr(i32x4_mul(i32x4_add(i32x4_abs(v_hi), c_hi), r_hi), SHIFT);
 
                 let sign_lo = i32x4_shr(v_lo, 31);
                 let sign_hi = i32x4_shr(v_hi, 31);

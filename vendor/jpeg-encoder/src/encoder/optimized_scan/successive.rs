@@ -1,9 +1,9 @@
 //! Optional progressive JPEG luma AC refinement, without restart intervals.
-//! The first two scans transmit coarse magnitudes. Later scans send signs for
+//! One or two initial scans transmit coarse magnitudes. Later scans send signs for
 //! newly significant coefficients and correction bits for existing ones.
 use super::{
-    AlignedBlock, CodingClass, Component, Counter, EncodingError, HuffmanTable, JfifWrite,
-    JfifWriter, Vec, write_band, write_initial_band,
+    AlignedBlock, CodingClass, Component, EncodingError, HuffmanTable, JfifWrite, JfifWriter, Vec,
+    measured, write_initial_band,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -159,43 +159,114 @@ impl JfifWrite for Trial<'_> {
     }
 }
 
-/// Return a complete AC stream only if strictly smaller than the original
-/// bands, including tables, scan headers, stuffing and padding. No block copy.
+// Entropy bits + DHT + SOS give a safe byte lower bound. Stuffing can
+// only increase the real length. Only close contests need exact counting.
+fn byte_floor(blocks: &[AlignedBlock], start: usize, end: usize) -> usize {
+    use crate::progressive::{AcEvent, initial_ac_events};
+    let mut counts = [0u32; 257];
+    counts[256] = 1;
+    let mut payload = 0usize;
+    initial_ac_events(blocks, start, end, 0, 0, |e| {
+        if let AcEvent::Symbol { symbol, bits, .. } = e {
+            counts[symbol as usize] += 1;
+            payload += usize::from(bits);
+        }
+        Ok::<(), core::convert::Infallible>(())
+    })
+    .unwrap_or_else(|never| match never {});
+    let table = HuffmanTable::new_optimized(counts);
+    for &symbol in table.values() {
+        payload += usize::from(table.get_for_value(symbol).0) * counts[symbol as usize] as usize;
+    }
+    // DHT (21 bytes plus symbols) and single-component SOS (10 bytes).
+    31 + table.values().len() + payload.div_ceil(8)
+}
+
+/// Try both coarse layouts in a single bounded buffer; they share the same
+/// refinement stream. Keep the original bands on ties or scratch exhaustion.
 pub(in crate::encoder) fn smaller(
     component: &Component,
     blocks: &[AlignedBlock],
     bands: &[(u8, u8)],
     shift: u8,
 ) -> Option<Vec<u8>> {
-    let mut bytes = 0;
-    let mut counter = JfifWriter::new(Counter(&mut bytes));
-    for &(start, end) in bands {
-        write_band(
-            &mut counter,
-            component,
-            blocks,
-            usize::from(start),
-            usize::from(end),
-            0,
-        )
-        .ok()?;
-    }
-    // One scratch stream at most the size of the raw luma FDCT reserve.
-    let limit = usize::try_from(bytes)
-        .ok()?
-        .checked_sub(1)?
-        .min(blocks.len().checked_mul(128)?);
+    let bound: usize = bands
+        .iter()
+        .map(|&(a, b)| byte_floor(blocks, a as usize, b as usize))
+        .sum();
+    let limit = bound.checked_mul(2)?.min(blocks.len().checked_mul(128)?);
     let mut data = Vec::new();
     data.try_reserve_exact(limit).ok()?;
+    let coarse = |data: &mut Vec<u8>, cut: usize, limit| {
+        let mut writer = JfifWriter::new(Trial { data, limit });
+        write_initial_band(&mut writer, component, blocks, 1, cut, 0, shift).ok()?;
+        if cut < 64 {
+            write_initial_band(&mut writer, component, blocks, cut, 64, 0, shift).ok()?;
+        }
+        Some(())
+    };
+    coarse(&mut data, 6, limit)?;
+    let base = data.len();
+    if coarse(
+        &mut data,
+        if shift == 2 { 64 } else { 3 },
+        limit.min(base.checked_mul(2)? - 1),
+    )
+    .is_some()
+    {
+        data.drain(..base);
+    } else {
+        data.truncate(base);
+    }
     let mut writer = JfifWriter::new(Trial {
         data: &mut data,
         limit,
     });
-    for (start, end) in [(1, 6), (6, 64)] {
-        write_initial_band(&mut writer, component, blocks, start, end, 0, shift).ok()?;
-    }
     for low in (0..shift).rev() {
         write_refinement(&mut writer, component, blocks, low).ok()?;
     }
+    if data.len() >= bound {
+        let mut bytes = 0u64;
+        for &(a, b) in bands {
+            bytes += measured(component, blocks, a as usize, b as usize, 0).ok()?;
+        }
+        if data.len() as u64 >= bytes {
+            return None;
+        }
+    }
     Some(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lower_bound_never_overstates_encoded_band_length() {
+        let component = Component {
+            id: 1,
+            quantization_table: 0,
+            dc_huffman_table: 0,
+            ac_huffman_table: 0,
+            horizontal_sampling_factor: 1,
+            vertical_sampling_factor: 1,
+        };
+        let mut blocks = Vec::new();
+        for i in 0..128 {
+            let mut block = AlignedBlock::new([0; 64]);
+            for k in 1..64 {
+                if i % 5 != 0 && k % (i % 13 + 1) == 0 {
+                    block.data[k] = ((i * k) % 511) as i16 - 255;
+                }
+            }
+            blocks.push(block);
+        }
+        for n in [1, 2, 32, 128] {
+            for (a, b) in [(1, 3), (3, 21), (21, 64), (1, 10), (10, 42), (42, 64)] {
+                let floor = byte_floor(&blocks[..n], a, b);
+                let bytes = measured(&component, &blocks[..n], a, b, 0).unwrap();
+                assert!(floor as u64 <= bytes);
+            }
+        }
+    }
 }

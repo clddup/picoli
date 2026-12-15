@@ -52,7 +52,7 @@ pub enum Parameters {
     },
     JpegSuccessiveLuma {
         control: Box<Parameters>,
-        /// Luma AC bands 1..6 and 6..64 followed by this many refinement scans.
+        /// Adaptive initial luma AC partition followed by this many refinement scans.
         bits: u8,
     },
     JpegChromaRefined {

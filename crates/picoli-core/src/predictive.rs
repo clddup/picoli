@@ -322,8 +322,15 @@ pub(crate) fn search_bounded_with_target(
     if step == 8
         && pixels >= 65_536
         && (reference.alpha.is_some() || !has_flat_runs(reference.pixels.as_raw(), width))
-        && let Some(alt) = grid::refine(reference, &mapped)
+        && let Some(mut alt) = grid::refine(reference, &mapped)
     {
+        let local = reference.alpha.is_none()
+            && grid::local(
+                reference.pixels.as_raw(),
+                alt.as_mut(),
+                width,
+                pixels / width,
+            );
         let bounds = crate::quality::Limits {
             pixel: score.weighted_pixel_error,
             edge: score.weighted_edge_error,
@@ -334,7 +341,7 @@ pub(crate) fn search_bounded_with_target(
         {
             mapped = Cow::Owned(alt);
             score = candidate;
-            suffix = "-grid";
+            suffix = if local { "-grid-local" } else { "-grid" };
         }
     }
     let (data, filter) = palette::encode_truecolor(reference, &mapped)?;

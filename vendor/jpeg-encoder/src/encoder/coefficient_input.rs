@@ -269,8 +269,8 @@ impl<W: JfifWrite> Encoder<W> {
     }
     /// Compare split luma against successive approximation without changing
     /// the coefficients. Returns the number of refinement scans (zero when
-    /// the split wins or restarts preclude refinement). The initial AC bands
-    /// for refinement are 1..6 and 6..64, with no DC or chroma changes.
+    /// the split wins or restarts preclude refinement). The initial AC partition is
+    /// selected by encoded length, with no DC or chroma changes.
     pub fn encode_quantized_adaptive_luma(
         self,
         image: QuantizedImage<'_>,
@@ -305,11 +305,10 @@ impl<W: JfifWrite> Encoder<W> {
                 return Err(bad("Invalid luma spectral cuts"));
             }
         }
-        if !matches!(plan, ScanPlan::Uniform)
-            && !(self.optimize_huffman_table
-                && self.progressive_eob_runs
-                && self.progressive_scan_huffman)
-        {
+        let supports_scan_optimization = self.optimize_huffman_table
+            && self.progressive_eob_runs
+            && self.progressive_scan_huffman;
+        if !matches!(plan, ScanPlan::Uniform) && !supports_scan_optimization {
             return Err(bad(
                 "Scan optimization requires optimized Huffman/EOBRUN/per-scan tables",
             ));

@@ -177,7 +177,7 @@ pub(crate) fn split_luma(
             ("split-luma", Parameters::JpegSplitLuma { control, cuts })
         } else {
             (
-                "successive-luma",
+                "adaptive-successive-luma",
                 Parameters::JpegSuccessiveLuma { control, bits },
             )
         };

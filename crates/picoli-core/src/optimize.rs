@@ -44,6 +44,12 @@ pub enum Parameters {
         step: u8,
         filter: &'static str,
     },
+    PngTwinLattice {
+        filter: &'static str,
+    },
+    PngMonoPhoto {
+        filter: &'static str,
+    },
     JpegSplitLuma {
         control: Box<Parameters>,
         /// Exclusive zigzag endpoints of the first two luma AC bands.

@@ -120,7 +120,7 @@ pub(super) fn refine(reference: &Reference, old: &RgbImage) -> Option<RgbImage> 
 // An image-wide refusal is deliberately conservative. Sample horizontal and
 // vertical lines. A long, low-slope monotone RGB ramp can turn into bands even
 // if global SSE, peak and gradient error all decrease.
-fn has_ramp(src: &RgbImage) -> bool {
+pub(super) fn has_ramp(src: &RgbImage) -> bool {
     let (width, height) = (src.width() as usize, src.height() as usize);
     let pixels = src.as_raw();
     for (length, count, step, line) in

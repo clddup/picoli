@@ -80,7 +80,110 @@ fn arrange(raw: &[u8], w: usize, n: usize) -> Option<Vec<usize>> {
         }
         scores[x] = i32::MIN / 2;
     }
+    // On smaller low-color planes, preserve the original permutation and
+    // probe margin: sparse streams are poor predictors of the final parse.
+    if n == 256 || raw.len() + raw.len() / w >= 256 * 1024 {
+        relocate(&mut q, &mut pair, &mut gap);
+    }
     Some(q)
+}
+
+// Coordinate descent on weighted distances. gap[k] is the total weight
+// crossing the cut before q[k]. Remove one color, price all positions, then
+// put it back at the minimum. Only edges of that color change crossing sums.
+fn relocate(q: &mut [usize], pair: &mut [i32], gap: &mut [i32]) {
+    let n = q.len();
+    let mut pos = [0; 256];
+    for (i, &x) in q.iter().enumerate() {
+        pos[x] = i;
+    }
+    let mut original = Vec::new();
+    if original.try_reserve_exact(pair.len()).is_err() {
+        return;
+    }
+    original.extend_from_slice(pair);
+    for pass in 0..5 {
+        if pass >= 3 {
+            // Inverse-distance reweighting models the higher value of
+            // keeping frequent short residuals together. Restart from raw counts.
+            gap.fill(0);
+            for (i, &a) in q.iter().enumerate() {
+                for (j, &b) in q[..i].iter().enumerate() {
+                    let f = original[a * n + b] * (8192 / (13 + (i - j) as i32));
+                    pair[a * n + b] = f;
+                    pair[b * n + a] = f;
+                    gap[j + 1] += f;
+                    gap[i + 1] -= f;
+                }
+            }
+            for k in 1..=n {
+                gap[k] += gap[k - 1];
+            }
+        }
+        for t in 0..n {
+            let x = if pass % 2 == 0 { t } else { n - 1 - t };
+            let from = pos[x];
+            let edge = &pair[x * n..(x + 1) * n];
+            let mut left = 0;
+            let mut right = 0;
+            for i in 0..from {
+                left += edge[q[i]];
+                gap[i + 1] -= left;
+            }
+            for i in (from + 1..n).rev() {
+                right += edge[q[i]];
+                gap[i] -= right;
+            }
+            // Sum of horizontal + vertical transitions < 2^20. Individual
+            // cuts fit in i32 even after reweighting; integrate them in i64.
+            let mut best = 0;
+            let mut to = from;
+            let mut cost = -i64::from(gap[from]);
+            let mut diff = left - right;
+            for i in from + 1..n {
+                let v = edge[q[i]];
+                cost += i64::from(diff + v);
+                diff += 2 * v;
+                let price = cost + i64::from(gap[i + 1]);
+                if price < best {
+                    best = price;
+                    to = i;
+                }
+            }
+            cost = -i64::from(gap[from]);
+            diff = right - left;
+            for i in (0..from).rev() {
+                let v = edge[q[i]];
+                cost += i64::from(diff + v);
+                diff += 2 * v;
+                let price = cost + i64::from(gap[i]);
+                if price < best {
+                    best = price;
+                    to = i;
+                }
+            }
+            if to < from {
+                q[to..=from].rotate_right(1);
+                gap.copy_within(to..from, to + 1);
+            } else if to > from {
+                q[from..=to].rotate_left(1);
+                gap.copy_within(from + 2..=to + 1, from + 1);
+            }
+            for i in from.min(to)..=from.max(to) {
+                pos[q[i]] = i;
+            }
+            left = 0;
+            right = 0;
+            for i in 0..to {
+                left += edge[q[i]];
+                gap[i + 1] += left;
+            }
+            for i in (to + 1..n).rev() {
+                right += edge[q[i]];
+                gap[i] += right;
+            }
+        }
+    }
 }
 
 fn transform(raw: &mut [u8], w: usize, q: &[usize], trial: &mut [u8]) -> Option<()> {
@@ -156,7 +259,7 @@ pub(crate) fn adapt(
     let size = z.zlib_compress(&trial, &mut tmp).ok()?;
     // Smaller planes need a stronger signal; sparse streams keep level 11.
     let required = if filtered.len() < 256 * 1024 {
-        970
+        if plte.len() == 768 { 960 } else { 970 }
     } else {
         985
     };
@@ -171,7 +274,7 @@ pub(crate) fn adapt(
     filtered.copy_from_slice(&trial);
     Some((
         palette,
-        if size * 1000 <= before * 970 && filtered.len() >= 256 * 1024 && 3 * size >= filtered.len()
+        if size * 1000 <= before * 950 && filtered.len() >= 256 * 1024 && 3 * size >= filtered.len()
         {
             10
         } else {
@@ -183,6 +286,39 @@ pub(crate) fn adapt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relocation_preserves_a_permutation_and_exact_cut_weights() {
+        // Recompute all cuts from scratch after moving a scrambled chain.
+        let n = 64;
+        let mut q: Vec<_> = (0..n).map(|i| (i * 17) % n).collect();
+        let mut pair = vec![0; n * n];
+        for i in 1..n {
+            pair[i * n + i - 1] = 8000;
+            pair[(i - 1) * n + i] = 8000;
+        }
+        let cuts = |order: &[usize], edges: &[i32]| -> Vec<i32> {
+            (0..=n)
+                .map(|k| {
+                    let mut weight = 0;
+                    for &a in &order[..k] {
+                        for &b in &order[k..] {
+                            weight += edges[a * n + b];
+                        }
+                    }
+                    weight
+                })
+                .collect()
+        };
+        let mut gap = cuts(&q, &pair);
+        let original = pair.clone();
+        let before: i32 = gap.iter().sum();
+        relocate(&mut q, &mut pair, &mut gap);
+        assert_eq!(gap, cuts(&q, &pair));
+        assert!(cuts(&q, &original).iter().sum::<i32>() < before);
+        q.sort_unstable();
+        assert!(q.into_iter().eq(0..n));
+    }
 
     #[test]
     fn invalid_rows_or_palette_indices_never_change_the_input() {

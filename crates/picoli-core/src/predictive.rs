@@ -12,6 +12,73 @@ use image::RgbImage;
 use std::borrow::Cow;
 
 mod grid;
+mod twin;
+
+// Only consider continuous grayscale when no palette qualified. Rounding
+// to the nearest multiple of three preserves 0/255 and moves at most one level.
+pub(crate) fn mono(
+    reference: &Reference,
+    analysis: &Analysis,
+    limits: crate::quality::Limits,
+) -> Result<Option<Candidate>, Error> {
+    if reference.alpha.is_some() || limits.edge < 4.0 {
+        return Ok(None);
+    }
+    let src = reference.pixels.as_raw();
+    let mut seen = [false; 256];
+    let mut flat = 0usize;
+    let mut prev = 0;
+    for p in src.chunks_exact(3) {
+        if p[0] != p[1] || p[1] != p[2] {
+            return Ok(None);
+        }
+        seen[p[0] as usize] = true;
+        flat += usize::from(p[0] == prev);
+        prev = p[0];
+    }
+    if seen.iter().filter(|&&v| v).count() < 128
+        || flat * 9 >= src.len()
+        || grid::has_ramp(&reference.pixels)
+    {
+        return Ok(None);
+    }
+    let mut plane = Vec::new();
+    let mut rgb = Vec::new();
+    if plane.try_reserve_exact(src.len() / 3).is_err() || rgb.try_reserve_exact(src.len()).is_err()
+    {
+        return Ok(None);
+    }
+    for &sample in src.iter().step_by(3) {
+        let v = (((u16::from(sample) + 1) / 3) * 3) as u8;
+        plane.push(v);
+        rgb.extend_from_slice(&[v; 3]);
+    }
+    let (width, height) = reference.pixels.dimensions();
+    let image = RgbImage::from_raw(width, height, rgb)
+        .ok_or_else(|| Error::Encoding("grayscale buffer mismatch".into()))?;
+    let Some(score) = analysis.score_with_limits(&image, limits)? else {
+        return Ok(None);
+    };
+    drop(image);
+    if !limits.accepts(&score) {
+        return Ok(None);
+    }
+    let (data, filter) = palette::encode_data(
+        &plane,
+        width,
+        height,
+        png::BitDepth::Eight,
+        png::ColorType::Grayscale,
+        None,
+    )?;
+    Ok(Some(Candidate {
+        id: "png-mono-photo".into(),
+        parameters: Parameters::PngMonoPhoto { filter },
+        bytes: data.len(),
+        data,
+        score,
+    }))
+}
 
 pub(crate) const STEPS: [u8; 7] = [2, 3, 4, 6, 8, 12, 16];
 
@@ -282,6 +349,23 @@ pub(crate) fn search_bounded_with_target(
             };
             (Cow::Owned(mapped), score)
         };
+        // Avoid pricing smaller steps only after both rate probes and the
+        // full-resolution quality check pass. Keep competing palettes intact.
+        if step == 8
+            && best_trial.is_none()
+            && best_png_bytes.is_none()
+            && limits.pixel >= 36.0
+            && let Some((trial, score)) = twin::try_twin(reference, analysis, &mapped, limits)
+        {
+            let (data, filter) = palette::encode_truecolor(reference, &trial)?;
+            return Ok(Some(Candidate {
+                id: "png-twin-lattice".into(),
+                parameters: Parameters::PngTwinLattice { filter },
+                bytes: data.len(),
+                data,
+                score,
+            }));
+        }
         let rank_bytes = if best_png_bytes.is_none() && (stop_at_first || steps.len() == 1) {
             // No competing step or palette: the preview cannot affect selection.
             0
@@ -568,6 +652,43 @@ mod tests {
             source_format: "png",
             jpeg_metadata: Default::default(),
         }
+    }
+
+    #[test]
+    fn mono_bounds_gray_samples_and_rejects_alpha_ramps_and_zero_strength() {
+        let mut r = reference();
+        r.pixels = RgbImage::from_fn(257, 257, |x, y| {
+            image::Rgb([((x * 71 + y * 13) % 256) as u8; 3])
+        });
+        r.alpha = None;
+        let a = Analysis::new(&r.pixels).unwrap();
+        let limits = crate::quality::Strength::default().limits();
+        let c = mono(&r, &a, limits).unwrap().unwrap();
+        let decoded = crate::decode_baseline(&c.data).unwrap();
+        assert_eq!(c.data[25], 0);
+        assert_eq!(decoded.pixels.dimensions(), r.pixels.dimensions());
+        assert_ne!(decoded.pixels, r.pixels);
+        assert!(
+            r.pixels
+                .as_raw()
+                .iter()
+                .zip(decoded.pixels.as_raw())
+                .all(|(x, y)| x.abs_diff(*y) <= 1)
+        );
+        assert!(
+            mono(&r, &a, crate::quality::Strength::new(0).unwrap().limits())
+                .unwrap()
+                .is_none()
+        );
+        r.alpha = Some(image::GrayImage::new(257, 257));
+        assert!(mono(&r, &a, limits).unwrap().is_none());
+        r.alpha = None;
+        r.pixels = RgbImage::from_fn(256, 257, |x, _| image::Rgb([x as u8; 3]));
+        assert!(
+            mono(&r, &Analysis::new(&r.pixels).unwrap(), limits)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

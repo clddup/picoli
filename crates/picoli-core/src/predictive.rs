@@ -11,7 +11,7 @@ use crate::{
 use image::RgbImage;
 use std::borrow::Cow;
 
-mod grid;
+pub(crate) mod grid;
 mod twin;
 
 // Only consider continuous grayscale when no palette qualified. Rounding
@@ -128,7 +128,7 @@ fn same_rgb(raw: &[u8], a: usize, b: usize) -> bool {
     raw[a] == raw[b] && raw[a + 1] == raw[b + 1] && raw[a + 2] == raw[b + 2]
 }
 
-fn has_flat_runs(raw: &[u8], width: usize) -> bool {
+pub(crate) fn has_flat_runs(raw: &[u8], width: usize) -> bool {
     let pixels = raw.len() / 3;
     let stride = pixels.div_ceil(4096).max(1);
     let (mut flat, mut samples) = (0usize, 0usize);
@@ -375,6 +375,19 @@ pub(crate) fn search_bounded_with_target(
             let (fast_data, _) = palette::encode_truecolor_with(reference, &mapped, true)?;
             fast_data.len()
         };
+        if step == 8
+            && best_trial.is_none()
+            && width >= 128
+            && reference.pixels.height() >= 128
+            && (36.0..=96.0).contains(&limits.pixel)
+            && (131072..=1048576).contains(&pixels)
+            && reference.alpha.is_none()
+            && best_png_bytes.is_some_and(|b| rank_bytes * 10 > b * 12 && b * 5 > pixels)
+            && !has_flat_runs(reference.pixels.as_raw(), width)
+            && !grid::has_ramp(&reference.pixels)
+        {
+            return Ok(None);
+        }
         if best_trial
             .as_ref()
             .is_none_or(|old| (rank_bytes, step) < (old.0, old.1))

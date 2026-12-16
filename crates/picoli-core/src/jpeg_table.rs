@@ -1,5 +1,6 @@
 //! Frozen v80 global luma quantizer proposals, admitted as an optional finisher.
 //! Models propose only; full JPEG bytes and all three actual RGB errors decide.
+mod band;
 mod chroma;
 mod coefficient_io;
 mod coupled;
@@ -164,7 +165,6 @@ pub(crate) fn split_luma(
     else {
         return Ok(());
     };
-    drop(frame);
     if data.len() < current.bytes {
         if cfg!(debug_assertions)
             && crate::decode_with_budget(&data, analysis.memory_budget_bytes)?.pixels
@@ -189,7 +189,9 @@ pub(crate) fn split_luma(
             score: current.score.clone(),
         });
     }
-    Ok(())
+    band::try_band(
+        source, reference, analysis, candidates, strength, sampling, frame,
+    )
 }
 
 pub(crate) fn refine(

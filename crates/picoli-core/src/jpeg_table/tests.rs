@@ -967,3 +967,43 @@ fn coupled_repair_bypass_and_capture_errors_remain_distinct() {
     repair::refine(&[0], &r, &a, &mut candidates, Strength::default()).unwrap();
     assert_eq!(candidates.len(), 1);
 }
+
+#[test]
+fn band_allocation_preserves_luma_chroma_dc_and_sampling() {
+    let mut r = template(127, 99);
+    r.pixels = RgbImage::from_fn(127, 99, |x, y| {
+        Rgb([
+            (x * 7 + y * 3) as u8,
+            (y * 2 + x) as u8,
+            (x * 5 + y * 2) as u8,
+        ])
+    });
+    for sampling in [420, 422, 444] {
+        let data = generated(&r, sampling, coding(), 0);
+        let limit = resources::payload(127, 99, sampling).unwrap();
+        let old = coefficient_io::capture_spectrum(&data, &r, sampling, limit).unwrap();
+        let mut frame = old.clone();
+        assert!(band::tune(&r, sampling, &mut frame).unwrap() > 0);
+        assert_eq!(frame.components[0], old.components[0]);
+        assert_eq!(
+            frame.components[1].quantization_table,
+            frame.components[2].quantization_table
+        );
+        for (a, b) in old.components[1..].iter().zip(&frame.components[1..]) {
+            assert_eq!(a.quantization_table[0], b.quantization_table[0]);
+            assert!(
+                a.coefficients
+                    .iter()
+                    .step_by(64)
+                    .eq(b.coefficients.iter().step_by(64))
+            );
+        }
+        let bytes = coefficient_io::serialize_bounded(&r, &frame, coding(), data.len() * 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            coefficient_io::capture_spectrum(&bytes, &r, sampling, limit).unwrap(),
+            frame
+        );
+    }
+}

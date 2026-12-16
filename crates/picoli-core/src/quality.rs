@@ -1,4 +1,5 @@
 //! Experimental quality-constrained compression. No target file size is used.
+mod arc;
 use crate::{
     Error, Reference,
     analysis::{Analysis, Score},
@@ -340,6 +341,34 @@ fn run_png_palette_job(
                 }
             }
         }
+        if best_trial.fast_bytes > pixels / 5
+            && best_png_bytes.is_none()
+            && best_trial.coherence <= 64
+            && exact
+            && colors == 256
+            && (131072..=1048576).contains(&pixels)
+            && (36.0..=96.0).contains(&limits.pixel)
+            && best_trial.score.weighted_edge_error >= 8.0
+            && hist.bin_count() > 256
+            && reference.alpha.is_none()
+            && reference.pixels.width() >= 128
+            && reference.pixels.height() >= 128
+            && !predictive::has_flat_runs(
+                reference.pixels.as_raw(),
+                reference.pixels.width() as usize,
+            )
+            && !predictive::grid::has_ramp(&reference.pixels)
+            && let Some((nearest, _)) = zero_nearest.as_ref()
+        {
+            arc::polish(
+                &mut best_trial,
+                nearest,
+                reference,
+                analysis,
+                &palette,
+                limits,
+            );
+        }
         best_trial
     };
     if let Some(best_known) = best_png_bytes.filter(|_| !hist.protects_light_detail()) {
@@ -381,6 +410,7 @@ fn encode_png_palette_trial(
     trial: FastTrial,
     palette: &[[u8; 3]],
 ) -> Result<Candidate, Error> {
+    let arc = trial.ordered_palette.is_some() && trial.order == "as_generated";
     let arranged = trial.ordered_palette.as_deref().unwrap_or(palette);
     let mut packed_info = None;
     let (data, filter) = if trial.sample_filter != "auto" {
@@ -436,7 +466,9 @@ fn encode_png_palette_trial(
                 colors: palette.len(),
                 coherence: trial.coherence,
                 filter,
-                mapping: if trial.exact {
+                mapping: if arc {
+                    "spatial_refit"
+                } else if trial.exact {
                     "exact_cell_bounds"
                 } else {
                     "cell_two_nearest"
@@ -892,6 +924,7 @@ fn generate_jpeg_candidates(
         let mut prepared = jpeg::PreparedSampling::new(reference, sampling)?;
         let mut max_scale = 0u16;
         let mut sampling_accepted = false;
+        let mut detailed = None;
         // At scale 1, all three shapes quantize with identical all-one tables.
         // Reuse the exact admission result within this sampling/reference/limits.
         let mut finest_score: Option<Option<crate::analysis::Score>> = None;
@@ -900,10 +933,29 @@ fn generate_jpeg_candidates(
             crate::optimize::Shape::Spectrum,
             crate::optimize::Shape::Standard,
         ] {
+            // A different table shape must be competitive with the already
+            // accepted detail candidate. Probe the optimistic crossover first.
+            let mut crossover_score = None;
+            if let Some(scale) = detailed
+                && let Some(probe) = jpeg::crossover(&prepared, analysis, shape, scale)
+            {
+                let Some(score) =
+                    jpeg::score_prepared(&mut prepared, reference, analysis, shape, probe, limits)?
+                        .filter(|s| limits.accepts(s))
+                else {
+                    continue;
+                };
+                crossover_score = Some((probe, score));
+            }
             if let Some(c) = crate::jpeg_search::run_prepared(
                 &mut prepared,
                 strength,
                 |p, scale| {
+                    if let Some((probe, score)) = &crossover_score
+                        && scale == *probe
+                    {
+                        return Ok(Some(score.clone()));
+                    }
                     if scale == 1
                         && let Some(score) = &finest_score
                     {
@@ -925,6 +977,17 @@ fn generate_jpeg_candidates(
                 } = c.parameters
                 {
                     max_scale = max_scale.max(quantization_scale);
+                    if shape == jpeg::Shape::Detail
+                        && reference.source_format == "jpeg"
+                        && strength.percent() == DEFAULT_STRENGTH
+                        && (20..=60).contains(&quantization_scale)
+                        && (45000..=1000000).contains(
+                            &(u64::from(reference.pixels.width())
+                                * u64::from(reference.pixels.height())),
+                        )
+                    {
+                        detailed = Some(quantization_scale)
+                    }
                 }
                 candidates.push(c);
             }
@@ -1083,7 +1146,23 @@ pub fn compress_with_policy(
             }
             // Defer full lossless re-encode unless the image is small, low-color,
             // or lossy candidates did not beat the input file.
-            if pixels <= 262_144
+            if (pixels <= 262_144
+                && !(pixels >= 131072
+                    && hist.bin_count() > 512
+                    && reference.alpha.is_none()
+                    && reference.pixels.width() >= 128
+                    && reference.pixels.height() >= 128
+                    && best_png_bytes.is_some_and(|b| {
+                        b as u64 * 5 > pixels
+                            && (b as u64) < pixels
+                            && b as u64 * 4 < 3 * source.len() as u64
+                    })
+                    && (36.0..=96.0).contains(&limits.pixel)
+                    && !predictive::has_flat_runs(
+                        reference.pixels.as_raw(),
+                        reference.pixels.width() as usize,
+                    )
+                    && !predictive::grid::has_ramp(&reference.pixels)))
                 || hist.bin_count() <= 256
                 || best_png_bytes.is_none_or(|b| b >= source.len())
             {

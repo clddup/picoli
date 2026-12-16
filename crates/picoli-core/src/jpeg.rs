@@ -585,6 +585,51 @@ pub(crate) fn search(
     best.ok_or(Error::Encoding("no JPEG candidates".into()))
 }
 
+/// Estimate the finest competing scale using regularly spaced FDCT samples.
+/// This is advisory: use the original search for close calls and sparse images.
+pub(crate) fn crossover(
+    p: &PreparedSampling,
+    a: &Analysis,
+    shape: Shape,
+    detail: u16,
+) -> Option<u16> {
+    let cost = |shape, scale| {
+        let (y, c) = tables(a, shape, scale);
+        let mut sum = 0u64;
+        for (i, plane) in p.fdct.components.iter().enumerate() {
+            let table = if i == 0 { &y } else { &c };
+            let stride = plane.blocks.len().div_ceil(56).max(1);
+            let mut bits = 0u64;
+            for b in plane.blocks.iter().skip(stride / 2).step_by(stride) {
+                for (&v, &q) in b.data[1..].iter().zip(&table[1..]) {
+                    let step = u32::from(q) * 8;
+                    let v = u32::from(v.unsigned_abs());
+                    if v >= step / 2 {
+                        bits += u64::from(3 + 2 * ((v + step / 2) / step).ilog2());
+                    }
+                }
+            }
+            sum += bits * stride as u64;
+        }
+        sum
+    };
+    let reference = cost(Shape::Detail, detail);
+    if reference < 40000 {
+        return None;
+    }
+    let mut lo = 1;
+    let mut hi = detail * 2;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if cost(shape, mid) * 100 > reference * 107 {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    (lo >= 4).then_some(lo)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

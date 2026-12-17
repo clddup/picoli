@@ -1,4 +1,5 @@
 use super::{Analysis, Bin, Histogram, Reference, color, distance};
+use crate::palette::nearest;
 pub(crate) fn train(reference: &Reference, analysis: &Analysis, count: usize) -> Vec<[u8; 3]> {
     let hist = Histogram::new(reference, analysis);
     train_from_histogram(&hist, count)
@@ -17,15 +18,15 @@ fn farthest_seeds(bins: &[Bin], count: usize) -> Vec<[u8; 3]> {
     let mut nearest = vec![u64::MAX; bins.len()];
     while palette.len() < count.min(bins.len()) {
         let last = color(palette[palette.len() - 1]);
-        for (bin, error) in bins.iter().zip(&mut nearest) {
+        let (mut next, mut largest) = (0, 0);
+        for (i, (bin, error)) in bins.iter().zip(&mut nearest).enumerate() {
             *error = (*error).min(distance(bin.value, last));
+            let priority = *error * bin.seed_weight;
+            if priority > largest {
+                (next, largest) = (i, priority);
+            }
         }
-        let next = bins
-            .iter()
-            .enumerate()
-            .max_by_key(|&(i, bin)| (nearest[i] * bin.seed_weight, std::cmp::Reverse(i)))
-            .map_or(0, |(i, _)| i);
-        if nearest[next] == 0 {
+        if largest == 0 {
             break;
         }
         palette.push(bins[next].rgb);
@@ -53,17 +54,25 @@ pub(crate) fn train_from_histogram(hist: &Histogram, count: usize) -> Vec<[u8; 3
     } else {
         farthest_seeds(bins, count)
     };
+    refine(bins, &mut palette);
+    palette.sort_unstable();
+    palette.dedup();
+    palette
+}
+
+fn refine(bins: &[Bin], palette: &mut [[u8; 3]]) {
+    let indices: [u8; 256] = std::array::from_fn(|i| i as u8);
+    let indices = &indices[..palette.len()];
     // Refine on the weighted histogram, not on every pixel for every iteration.
     for _ in 0..5 {
-        let values: Vec<_> = palette.iter().copied().map(color).collect();
+        let values: Vec<_> = palette
+            .iter()
+            .map(|&rgb| nearest::pack(color(rgb)))
+            .collect();
         let mut sums = vec![[0u64; 4]; palette.len()];
         for bin in bins {
-            let chosen = values
-                .iter()
-                .enumerate()
-                .min_by_key(|&(i, &v)| (distance(v, bin.value), i))
-                .map_or(0, |(i, _)| i);
-            let sum = &mut sums[chosen];
+            let (chosen, _) = nearest::closest(bin.value, &values, indices);
+            let sum = &mut sums[usize::from(chosen)];
             for (c, channel) in sum[..3].iter_mut().enumerate() {
                 *channel += u64::from(bin.rgb[c]) * bin.weight;
             }
@@ -81,7 +90,4 @@ pub(crate) fn train_from_histogram(hist: &Histogram, count: usize) -> Vec<[u8; 3
             break;
         }
     }
-    palette.sort_unstable();
-    palette.dedup();
-    palette
 }

@@ -4,6 +4,7 @@ mod encode;
 mod filter;
 mod histogram;
 mod mapper;
+mod nearest;
 
 pub(crate) use encode::*;
 pub(crate) use filter::{

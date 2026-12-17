@@ -100,11 +100,19 @@ pub(crate) fn run_prepared<S>(
     let mut best_scale = 1u16;
     let mut best_score = finest_score;
 
-    // Bracket the acceptance boundary exponentially so typical scales (10..150)
-    // converge in ~7 probes instead of ~14.
-    let mut low = 1i32;
+    // At default strength or higher, start near the common boundary. A miss at 32
+    // bisects back to 16; a hit tests 48 before widening the bracket.
+    let initial = if strength.percent() >= crate::quality::DEFAULT_STRENGTH {
+        [32, 48]
+    } else {
+        [16, 32]
+    };
+    let mut low = 2i32;
     let mut high = 5000i32;
-    for probe in [16i32, 32, 64, 128, 256, 512, 1024, 2500, 5000] {
+    for probe in initial
+        .into_iter()
+        .chain([64, 128, 256, 512, 1024, 2500, 5000])
+    {
         if let Some(score) = score_only(state, probe as u16)? {
             best_scale = probe as u16;
             best_score = score;

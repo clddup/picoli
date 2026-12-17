@@ -179,3 +179,50 @@ fn bounded_jpeg_trials_and_search_match_full_scoring_bit_for_bit() {
     assert!(rejected > 0);
     assert!(accepted > 0);
 }
+
+#[test]
+fn prepared_search_finds_every_monotone_boundary_and_encodes_only_once() {
+    for strength in [0, 49, 50, 100].map(|n| Strength::new(n).unwrap()) {
+        for boundary in 0..=5000u16 {
+            let mut probes = Vec::new();
+            let mut encoded = Vec::new();
+            let result = jpeg_search::run_prepared(
+                &mut probes,
+                strength,
+                |seen, scale| {
+                    assert!(!seen.contains(&scale));
+                    seen.push(scale);
+                    Ok((scale <= boundary).then_some(analysis::Score {
+                        weighted_pixel_error: 0.0,
+                        weighted_edge_error: 0.0,
+                        worst_tile_error: 0.0,
+                        loss: 0.0,
+                    }))
+                },
+                |_, scale, score| {
+                    encoded.push(scale);
+                    Ok(Candidate {
+                        id: String::new(),
+                        parameters: optimize::Parameters::Original {
+                            source_format: "jpeg",
+                        },
+                        bytes: 0,
+                        data: Vec::new(),
+                        score,
+                    })
+                },
+            )
+            .unwrap();
+            if boundary == 0 {
+                assert!(result.is_none() && encoded.is_empty());
+                assert_eq!(probes, [1]);
+            } else {
+                assert_eq!(encoded, [boundary]);
+                if strength.percent() >= 50 && (32..48).contains(&boundary) {
+                    assert_eq!(&probes[..3], &[1, 32, 48]);
+                    assert_eq!(probes.len(), 7);
+                }
+            }
+        }
+    }
+}

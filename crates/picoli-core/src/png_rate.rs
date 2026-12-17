@@ -7,6 +7,9 @@ use miniz_oxide::deflate::core::{
 use std::io::Cursor;
 mod finish;
 pub(crate) mod graph;
+mod rows;
+pub(crate) use rows::filtered_rows_into;
+use rows::unfilter_scanlines;
 mod streamed;
 pub(crate) mod strips;
 pub(crate) use finish::refine;
@@ -105,168 +108,6 @@ fn feed_len(state: &mut CompressorOxide, input: &[u8], finish: bool) -> Result<u
         }
     }
     Ok(total)
-}
-
-fn unfilter_scanlines(
-    filtered: &[u8],
-    stride: usize,
-    height: usize,
-    bpp: usize,
-) -> Result<Vec<u8>, String> {
-    let len = stride.checked_mul(height).ok_or("PNG plane overflow")?;
-    if len.checked_add(height) != Some(filtered.len()) {
-        return Err("PNG scanline size mismatch".into());
-    }
-    let mut raw = Vec::new();
-    raw.try_reserve_exact(len)
-        .map_err(|_| "PNG plane allocation failed")?;
-    raw.resize(len, 0u8);
-    for y in 0..height {
-        let src = &filtered[y * (stride + 1)..(y + 1) * (stride + 1)];
-        let filter = src[0];
-        let payload = &src[1..];
-        let row_start = y * stride;
-        match filter {
-            0 => raw[row_start..row_start + stride].copy_from_slice(payload),
-            1 => {
-                for x in 0..stride {
-                    let left = if x >= bpp {
-                        raw[row_start + x - bpp]
-                    } else {
-                        0
-                    };
-                    raw[row_start + x] = payload[x].wrapping_add(left);
-                }
-            }
-            2 => {
-                if y == 0 {
-                    raw[row_start..row_start + stride].copy_from_slice(payload);
-                } else {
-                    let prev_start = (y - 1) * stride;
-                    for x in 0..stride {
-                        raw[row_start + x] = payload[x].wrapping_add(raw[prev_start + x]);
-                    }
-                }
-            }
-            3 => {
-                let prev_start = y.saturating_sub(1) * stride;
-                for x in 0..stride {
-                    let left = if x >= bpp {
-                        raw[row_start + x - bpp]
-                    } else {
-                        0
-                    };
-                    let up = if y > 0 { raw[prev_start + x] } else { 0 };
-                    let avg = ((u16::from(left) + u16::from(up)) / 2) as u8;
-                    raw[row_start + x] = payload[x].wrapping_add(avg);
-                }
-            }
-            4 => {
-                let prev_start = y.saturating_sub(1) * stride;
-                for x in 0..stride {
-                    let left = if x >= bpp {
-                        raw[row_start + x - bpp]
-                    } else {
-                        0
-                    };
-                    let up = if y > 0 { raw[prev_start + x] } else { 0 };
-                    let ul = if y > 0 && x >= bpp {
-                        raw[prev_start + x - bpp]
-                    } else {
-                        0
-                    };
-                    raw[row_start + x] = payload[x].wrapping_add(paeth(left, up, ul));
-                }
-            }
-            _ => return Err("invalid original PNG row filter".into()),
-        }
-    }
-    Ok(raw)
-}
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let p = i16::from(a) + i16::from(b) - i16::from(c);
-    let (da, db, dc) = (
-        (p - i16::from(a)).abs(),
-        (p - i16::from(b)).abs(),
-        (p - i16::from(c)).abs(),
-    );
-    if da <= db && da <= dc {
-        a
-    } else if db <= dc {
-        b
-    } else {
-        c
-    }
-}
-pub(crate) fn filtered_rows_into(
-    raw: &[u8],
-    original: &[u8],
-    stride: usize,
-    bpp: usize,
-    range: std::ops::Range<usize>,
-    choice: u8,
-    result: &mut Vec<u8>,
-) {
-    let (start, end) = (range.start, range.end);
-    result.clear();
-    if choice == 5 {
-        result.extend_from_slice(&original[start * (stride + 1)..end * (stride + 1)]);
-        return;
-    }
-    result.reserve((end - start) * (stride + 1));
-    for y in start..end {
-        result.push(choice);
-        let row = &raw[y * stride..(y + 1) * stride];
-        match choice {
-            0 => result.extend_from_slice(row),
-            1 => {
-                for x in 0..stride {
-                    let left = if x >= bpp { row[x - bpp] } else { 0 };
-                    result.push(row[x].wrapping_sub(left));
-                }
-            }
-            2 => {
-                if y == 0 {
-                    result.extend_from_slice(row);
-                } else {
-                    let prev = &raw[(y - 1) * stride..y * stride];
-                    for x in 0..stride {
-                        result.push(row[x].wrapping_sub(prev[x]));
-                    }
-                }
-            }
-            3 => {
-                let prev = if y > 0 {
-                    Some(&raw[(y - 1) * stride..y * stride])
-                } else {
-                    None
-                };
-                for x in 0..stride {
-                    let left = if x >= bpp { row[x - bpp] } else { 0 };
-                    let up = prev.map_or(0, |p| p[x]);
-                    result.push(row[x].wrapping_sub(((u16::from(left) + u16::from(up)) / 2) as u8));
-                }
-            }
-            4 => {
-                let prev = if y > 0 {
-                    Some(&raw[(y - 1) * stride..y * stride])
-                } else {
-                    None
-                };
-                for x in 0..stride {
-                    let left = if x >= bpp { row[x - bpp] } else { 0 };
-                    let up = prev.map_or(0, |p| p[x]);
-                    let upper_left = if x >= bpp {
-                        prev.map_or(0, |p| p[x - bpp])
-                    } else {
-                        0
-                    };
-                    result.push(row[x].wrapping_sub(paeth(left, up, upper_left)));
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -407,19 +248,22 @@ fn candidate_impl(
         // Original row stream wins exact price ties. Its previous prefix may
         // differ, so retaining this branch alone does not guarantee final gain.
         for choice in [5, 0, 1, 2, 3, 4] {
-            filtered_rows_into(&raw, &original, stride, bpp, start..end, choice, &mut rows);
-            // Original choice5 was already priced from exactly this state and
-            // wins all equal-price ties. Compare complete bytes, not just filter
-            // IDs or pixel values: packed-row padding must also be identical.
+            // Unfiltering preserves even packed-row padding. The same filter
+            // on every row must reproduce the original bytes, which win ties.
             if skip_duplicates
                 && choice != 5
-                && rows.as_slice() == &original[start * (stride + 1)..end * (stride + 1)]
+                && (start..end).all(|y| original[y * (stride + 1)] == choice)
             {
                 continue;
             }
+            filtered_rows_into(&raw, &original, stride, bpp, start..end, choice, &mut rows);
             let mut branch = state.clone();
             let extra_len = feed_len(&mut branch, &rows, false)?;
-            let tail_len = feed_len(&mut branch.clone(), &[], true)?;
+            let tail_len = if end == height {
+                feed_len(&mut branch, &[], true)?
+            } else {
+                feed_len(&mut branch.clone(), &[], true)?
+            };
             let price = emitted_model_bytes + extra_len + tail_len;
             if best.as_ref().is_none_or(|x| price < x.0) {
                 best = Some((price, choice, branch, extra_len));

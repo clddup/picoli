@@ -27,7 +27,7 @@ fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
 }
 
 #[inline(always)]
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
+pub(crate) fn paeth(a: u8, b: u8, c: u8) -> u8 {
     let a = i16::from(a);
     let b = i16::from(b);
     let c = i16::from(c);
@@ -44,7 +44,7 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn filter_row_fixed(
+pub(crate) fn filter_row_fixed(
     filter_type: u8,
     row: &[u8],
     prev: &[u8],

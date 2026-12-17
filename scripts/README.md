@@ -1,130 +1,97 @@
-# WASM compression regression harness
+# 核心构建、回归与压缩诊断
 
-`wasm-bench.mjs` runs the actual `web/pkg` web-target WASM in Node without external dependencies. It extends the small synthetic-image approach in `web/tests/wasm-smoke.mjs`; it does not replace that smoke test or test the browser UI, worker pool, or batch scheduler.
+从 `main` 根目录运行以下命令。只需压缩一张图时，使用 [CLI](../README.md#cli)。网页和 DOCX 的测试在 [site 分支](https://github.com/clddup/picoli/tree/site/scripts)。
 
-## Run and record
+## 选择检查方式
 
-Use Node 24 or newer. Build `web/pkg` with the commands in the root [README](../README.md#webassembly) if the binary and bindings are missing, then run these commands from the repository root.
+| 问题 | 使用 | 不回答什么 |
+| --- | --- | --- |
+| 构建包与指定提交一致吗？ | `package-wasm.mjs verify` | 不能单靠哈希证明下载来源可信 |
+| WASM 能加载并压缩吗？ | `crates/picoli-wasm/tests/wasm-smoke.mjs` | 不是实际浏览器界面测试 |
+| 固定样本有回归吗？ | `wasm-bench.mjs smoke` | 不是大图吞吐或内存测试 |
+| 两个版本的体积、误差和耗时差多少？ | `record` + `compare` | 不是人眼盲测 |
+| 一张图为什么没变小？ | `ratio_probe` | 诊断搜索不等于默认流程 |
+
+## 构建和校验
+
+先按 [WebAssembly 环境说明](../README.md#webassembly) 安装工具。打包脚本从指定的 Rust 工具链和锁文件读取版本，默认构建当前源码，生成独立的 web 目标包。
 
 ```sh
+bash scripts/build-wasm-package.sh
+node scripts/package-wasm.mjs verify target/wasm-pkg "$(git rev-parse HEAD)"
 node --test scripts/wasm-bench.test.mjs
+node crates/picoli-wasm/tests/wasm-smoke.mjs
 node scripts/wasm-bench.mjs smoke
-
-# Record the CURRENT working WASM. Choose a new filename for each baseline.
-node scripts/wasm-bench.mjs record --baseline /tmp/picoli-baseline-3be3759.json
-
-# After rebuilding a candidate, compare against that explicit baseline file.
-node scripts/wasm-bench.mjs compare \
-  --baseline /tmp/picoli-baseline-3be3759.json \
-  --output /tmp/picoli-candidate.json
 ```
 
-A baseline filename is just a label: it does not select or rebuild a Git revision. The initial reference is the current `3be3759` checkout and its working WASM, **not reconstructed measurements for an older version**. No historical performance numbers or full generated benchmark reports ship with the harness; the small committed size-only fixture below is the deliberate exception for automated regression checks.
+- `CORE_SOURCE_DIR` 指向待构建的核心源码，`WASM_PACKAGE_DIR` 指向输出包。分离源码与打包工具时请用绝对路径，校验时传**源码提交**而非脚本提交。基准脚本也支持 `--wasm-package-dir DIR`。
+- `core-version.json` 记录 `coreSha`、`build.recipeSha`、源和脚本工作区状态、工具版本、编译参数及文件摘要。`verify` 会检查文件清单、哈希、锁文件与绑定；发布包加 `--require-clean` 并使用可信的构建来源。
+- 基准报告优先使用通过校验的包清单。没有清单时，当前 Git 版本不能证明已有 WASM 从哪份源码构建。历史结果应同时保留包哈希、运行环境和构建记录。
 
-Each report records the checkout revision and dirty status, WASM and JS-binding SHA-256 hashes, binary size and modification time, Cargo lockfile hash, installed tool versions, and relevant environment variables. The ignored `web/pkg` package has no embedded build-commit provenance, so the checkout revision does **not** certify which source produced an existing binary. For a source-verified baseline, build it yourself from the intended clean source revision using the documented build commands, then record it and retain the build log alongside the report. Installed tool versions and current flags describe the measuring environment, not verified past build inputs.
+## WASM 回归
 
-`record` requires `--baseline` and writes only that new file. `compare` requires an existing explicit baseline and optionally writes a new `--output` report. `smoke` uses the same corpus and checks with fewer repeats; it accepts an optional `--output` but no baseline. Every report write uses exclusive creation, so these commands never overwrite an existing baseline or candidate report.
+[测试集](wasm-bench-fixtures.mjs) 固定为 4 张生成的 PNG 和 1 张[合成 JPEG](fixtures/photo-noise.jpg)，均为 96 × 64，覆盖噪声、渐变、线条和透明度。每张运行强度 0、50、100，共 15 项。不会扫描用户目录或读取私有样本。
 
-Keep reports in `/tmp` or the already ignored `output/` directory; create `output/` yourself if you use it. Do not commit generated reports or private images. The harness reads only its fixed synthetic fixtures and never scans `samples/` or accepts private sample paths.
+每项检查格式、尺寸、输出不大于输入、重复调用字节一致、逐像素 Alpha、完全透明处的隐藏 RGB，以及 8 位 RGB 的 RMSE ≤ 64。强度 0 也允许重新编码；历史基准里部分输出与输入等大，不表示现在要求字节直通。输入 PNG 由 Node 解包；输入 JPEG 与结果借助核心的 `baseline_encode` 解码转 PNG 再检查，**不是两个独立解码器的交叉验证**。RMSE 上限只拦截明显异常。
 
-## Fixed corpus and checks
+`smoke` 对照[仓库体积基线](fixtures/wasm-size-baseline.json)。该文件记录的是检出 `3be3759` 时已有 WASM 的测量结果，未证明二进制源码版本，不含历史测速。脚本不会自动刷新它。更新时要审查样本哈希、版本来源和每项字节变化，不要为了让失败消失直接覆盖基线。
 
-All five inputs are 96 × 64 pixels. The four generated RGBA PNGs contain seeded photo-like spatial color variation and noise, a smooth gradient, sharp lines, and flat regions with alpha values 0/64/128/255. PNG construction uses filter 0 and level-0 zlib, as in the existing smoke test, so these deliberately unoptimized inputs exercise compression rather than represent typical camera or already-optimized images.
-
-The repository has no tracked JPEG image fixture. `fixtures/photo-noise.jpg` freezes a public synthetic JPEG made from the seeded photo-noise PNG through the working WASM's `baseline_encode(input, 'jpeg', 92)` at checkout `3be3759`. Its SHA-256 is `cc3b8cd809b960c41aa803f83c849ec7ef830223d8e9586aad0e72320ee5473d`. The harness reads these frozen JPEG bytes; it does not regenerate them with the candidate encoder. The unit tests pin every input's hash.
-
-Every image runs at strengths 0, 50, and 100. Each of the 15 cases checks the following invariants:
-
-- The PNG signature or JPEG SOI/EOI remains valid, and WASM header inspection reports the original format and dimensions.
-- Strength 0 returns the exact input bytes, and no output exceeds its input size.
-- Warmup and measured calls return deterministic bytes within the run.
-- The output decodes to the original dimensions. Alpha values and fully transparent pixels' hidden RGB remain byte-exact.
-- Decoded RGB RMSE stays at or below 64 on an 8-bit scale. This broad sanity ceiling catches gross corruption, not subtle visual regressions.
-
-The PNG source reference pixels come directly from Node's inflate/unfilter of the synthetic input. JPEG reference pixels and all output pixels use `baseline_encode(..., 'png', 0)` as a decode/lossless-reencode bridge, followed by Node inflate/unfilter of its RGB, RGBA, grayscale, or indexed PNG. Output decoding shares the engine's decoder, so these checks are **not independent codec conformance tests**. Reports include RGB RMSE and maximum channel error; comparisons print RMSE deltas for manual review. An RGB RMSE delta alone does not fail a comparison, and neither the sanity ceiling nor these synthetic inputs prove perceptual equivalence.
-
-## Default smoke size gate
-
-`smoke` automatically checks all 15 cases against the committed `fixtures/wasm-size-baseline.json`; no manual baseline path or report generation is necessary. This compact fixture contains only input hashes, input/output byte counts, strengths, formats, dimensions, the measured WASM hash, and the explicit unverified compiled-source provenance. It records the existing working WASM at checkout `3be3759`, not an inferred historical build, and contains no timing data.
-
-Each case allows growth of `max(baseline_bytes * 0.02, 64)` bytes. A larger increase exits with status 1 and identifies the failing case, so an automated job can run `node scripts/wasm-bench.mjs smoke` to block obvious size regressions without flaky timing gates. The output-must-not-exceed-input constraint remains independent and absolute, even when a baseline allowance would otherwise permit growth. The check also rejects changed input hashes, formats, dimensions, strengths, or missing cases rather than silently using an incompatible corpus.
-
-Treat changes to the committed fixture as reviewed baseline changes: measure the intended working WASM, verify the fixed corpus, and update the size entries and provenance explicitly. The harness never rewrites this fixture automatically. No CI workflow changes are part of this harness.
-
-## Compare thresholds
-
-Manual `compare` uses the same default size rule: a case fails when its output grows by **more than both 2% and 64 bytes** relative to its explicit recorded report. Equivalently, the allowance is `max(baseline_bytes * 0.02, 64)`. These defaults avoid treating tiny absolute changes as failures; they do not tolerate an output larger than its original input.
-
-Set explicit allowances when you need a stricter check. Zero allowances fail on any byte increase.
+### 对比两个版本
 
 ```sh
-node scripts/wasm-bench.mjs compare \
-  --baseline /tmp/picoli-baseline-3be3759.json \
-  --max-size-percent 0 --max-size-bytes 0
+mkdir -p output
+# 先选中旧版包
+node scripts/wasm-bench.mjs record --baseline output/before.json
+
+# 构建新版或切换 WASM_PACKAGE_DIR 后再运行
+node scripts/wasm-bench.mjs compare --baseline output/before.json --output output/after.json
 ```
 
-Timings remain advisory by default, regardless of how much they change. You can explicitly gate per-case median increases on a controlled machine, but this tiny corpus includes submillisecond strength-0 calls and is not a good timing gate for shared machines.
+报告文件必须是新路径。文件名不选择 Git 版本，建议另存两份实测包。测试实现、输入、强度、参考像素或尺寸不匹配时，比较会失败。运行环境和重复次数不同会产生警告。
+
+- **体积**：相对基线单项允许增长 `max(基线字节 × 2%, 64 B)`，仍不得大于原图。手动比较加 `--max-size-percent 0 --max-size-bytes 0` 可禁止任何增长。
+- **时间**：默认只报告，不阻止通过。普通模式预热 1 次、测 5 次，`smoke` 测 2 次。`--warmups` 和 `--runs` 各接受 1–100；仅在稳定环境中用例如 `--max-time-percent 30` 限制每项中位耗时涨幅。
+- **范围**：仅计同步 `compress_experimental`，含 JS 与 WASM 间传输，不含初始化、夹具生成、校验、界面与 Worker 调度。线性内存容量不是峰值 RSS。误差变化应单独复核。
+
+## 原生诊断
+
+[ratio_probe](../crates/picoli-cli/examples/ratio_probe.rs) 从指定路径读取文件，按行输出 JSON。报告包含路径，不要提交私有文件名、样本和原始报告。
 
 ```sh
-node scripts/wasm-bench.mjs compare \
-  --baseline /tmp/picoli-baseline-3be3759.json \
-  --runs 10 --warmups 2 --max-time-percent 30
+cargo build --locked --release -p picoli-cli --example ratio_probe
+./target/release/examples/ratio_probe production 50 scripts/fixtures/photo-noise.jpg
+# 先按主 README 的 CLI 示例生成 output/example/selected.jpg
+./target/release/examples/ratio_probe verify 50 scripts/fixtures/photo-noise.jpg output/example/selected.jpg
+# 换成自己的 PNG 文件
+./target/release/examples/ratio_probe profiles 50 photo.png
 ```
 
-Record the baseline with matching `--runs` and `--warmups` for that experiment. Runs and warmups each accept integers from 1 to 100; ordinary record/compare runs use five measured repeats after one untimed warmup per case, while smoke uses two measured repeats. `--help` lists all options.
+- `production`：按单图自动预算调用同格式核心。`elapsed_ms` 只计核心调用；之后重新解码并验证尺寸、格式、透明度、字节上限和三项误差。支持一次传多个输入。
+- `verify`：仅接收一对原图和结果，检查同格式约束；不适合验证 PNG 转 JPEG 的结果。
+- `profiles`：仅 PNG。分别试算无损、预测和多档调色板任务，对比收尾前后的 `before_bytes` 与 `output_bytes`。会重复准备和收尾，不能用它的时间估计产品性能，也不代表穷尽所有可能编码。
 
-Comparisons reject mismatched harness/fixture fingerprints, strengths, input hashes, decoded-reference hashes, dimensions, or formats instead of comparing unlike workloads. After intentionally changing the harness or corpus, record a new baseline. Exit status 0 means all mandatory checks and enabled thresholds pass; status 1 means an invariant, comparison compatibility check, size threshold, explicitly enabled timing threshold, or execution fails.
-
-## Measurement boundaries
-
-The harness times only the synchronous `compress_experimental` call, including its JS/WASM transfers. Fixture generation, module initialization, hashing, validation, and decoded quality checks stay outside each timed interval. Reports retain every warm measured sample plus min/median/max; initialization time appears separately. Image/strength cases run serially in a fixed order on one shared WASM instance with automatic per-image memory planning.
-
-Node/V8, CPU model and count, OS, architecture, total machine memory, and repetition settings make the environment visible. The comparison warns if these environment or repetition settings differ, but it still applies an explicitly requested timing threshold. CPU power state, background load, JIT, garbage collection, thermal changes, and case order can affect timings even after warming.
-
-The reported final linear-memory size is not peak RSS, available memory, or a memory-safety benchmark. These small fixtures do not measure production throughput, large-image memory behavior, browser responsiveness, or concurrent worker scheduling. Use representative separately managed public corpora and real-browser measurements for those questions.
-
-## Diagnose search and finishing losses locally
-
-The native `ratio_probe` example reads only the image paths you supply and writes JSON lines to stdout. Production mode times the complete core call, then independently decodes and scores its output outside the timer. It checks the requested quality limits, format, dimensions, transparency, zero-strength passthrough, and output size.
+如需定位更细的差异，可运行默认跳过的本地实验。输入路径和强度只对该命令生效：
 
 ```sh
-cargo run --locked --release -p picoli-cli --example ratio_probe -- \
-  production 50 /path/to/image.png
-
-cargo run --locked --release -p picoli-cli --example ratio_probe -- \
-  profiles 50 /path/to/image.png
-
-# Decode and score an actual output file, including a result produced by WASM.
-cargo run --locked --release -p picoli-cli --example ratio_probe -- \
-  verify 50 /path/to/image.png /path/to/compressed.png
+PICOLI_RATIO_INPUT=photo.png PICOLI_RATIO_STRENGTH=50 PICOLI_RATIO_COLORS=256,128 \
+  cargo test --locked --release -p picoli-core quality::ratio_tests::inspect_palette_grid -- --ignored --nocapture
+PICOLI_RATIO_INPUT=photo.png PICOLI_RATIO_STRENGTH=50 \
+  cargo test --locked --release -p picoli-core quality::ratio_tests::inspect_predictive_steps -- --ignored --nocapture
+PICOLI_RATIO_INPUT=photo.png PICOLI_RATIO_STRENGTH=50 \
+  cargo test --locked --release -p picoli-core quality::ratio_tests::compare_packing_levels -- --ignored --nocapture
 ```
 
-The PNG-only `profiles` mode finishes every existing palette/lossless/predictive job separately, instead of rejecting a job based on its intermediate size relative to the input. It uses the current fast finishers and each job's current mapping policy. It is an expanded-candidate diagnostic, not an exhaustive oracle, the old compressor, or a fair timing comparison with production: it repeats histogram construction and finishing work.
+调色板实验还可用 `PICOLI_RATIO_MAPPING=approx` 和 `PICOLI_RATIO_COHERENCES=4608,5120` 缩小搜索范围。诊断开销不计入正式测速。
 
-Production PNG finishing is shared by the CLI and WASM core and retains the existing single-winner stage order: palette reorder, the existing small-image rate pass, then adaptive libdeflate packing. It does not add a second palette/coherence search or retry a losing candidate after finishing. Those experiments reduced size but significantly increased runtime and are not enabled. Retained mapping optimizations must match the existing indices and scores, including tie-breaking and early rejection, rather than weaken quality checks. Validate both actual decoded outputs and controlled before/after runtime; a smaller file does not justify a noticeable slowdown.
+## 如何报告结果
 
-Opt-in ignored tests inspect the complete palette/coherence grid, predictive steps, or exact-pixel DEFLATE level tradeoffs. They require local paths and do not run in ordinary CI. The palette-grid test verifies actual decoded quality and transparency; timings include diagnostic verification overhead and must not be presented as production timings.
+先固定输入清单、哈希、强度、格式策略和预算。按输入逐一比对结果，记录变小、不变、变大、失败和质量变化的数量。测速时固定机器与编译配置，交替跑新旧版，不与构建或其他基准重叠。按 PNG、JPEG 分组后再看整体，区分以下指标：
 
-```sh
-PICOLI_RATIO_INPUT=/path/to/image.png PICOLI_RATIO_STRENGTH=50 \
-  PICOLI_RATIO_COLORS=256,128 \
-  cargo test --locked --release -p picoli-core \
-  quality::ratio_tests::inspect_palette_grid -- --ignored --nocapture
+| 指标 | 计算 | 方向 |
+| --- | --- | --- |
+| 输出体积 | 选中文件字节数之和 | 越小越好 |
+| 比旧版额外节省 | 旧版输出字节 − 新版输出字节 | 正数表示变小 |
+| 相对原图节省比例 | 1 − 总输出字节 / 总输入字节 | 越大越好 |
+| 耗时降低比例 | 1 − 新版耗时 / 旧版耗时 | 正数表示更快 |
 
-# Probe finer gaps without re-running every coarse point or mapping mode.
-PICOLI_RATIO_INPUT=/path/to/image.png PICOLI_RATIO_STRENGTH=95 \
-  PICOLI_RATIO_COLORS=12 PICOLI_RATIO_MAPPING=approx \
-  PICOLI_RATIO_COHERENCES=4608,5120,6144,7168 \
-  cargo test --locked --release -p picoli-core \
-  quality::ratio_tests::inspect_palette_grid -- --ignored --nocapture
-
-PICOLI_RATIO_INPUT=/path/to/image.png PICOLI_RATIO_STRENGTH=50 \
-  cargo test --locked --release -p picoli-core \
-  quality::ratio_tests::inspect_predictive_steps -- --ignored --nocapture
-
-PICOLI_RATIO_INPUT=/path/to/image.png PICOLI_RATIO_STRENGTH=50 \
-  cargo test --locked --release -p picoli-core \
-  quality::ratio_tests::compare_packing_levels -- --ignored --nocapture
-```
-
-Keep representative inputs, private filenames, and generated reports outside tracked source (for example, in ignored `samples/` and `output/`). Preserve the baseline binary and input hashes before making codec changes. Run before/after timing measurements serially on the same machine, without overlapping builds or other benchmarks; overlapping diagnostic jobs are useful for byte comparisons, not trustworthy speed comparisons.
+公开结果示例见 [压缩流程与实测](../docs/compression.md)。原始报告保存在被忽略的 `output/`，输入保存在 `samples/` 或仓库之外。

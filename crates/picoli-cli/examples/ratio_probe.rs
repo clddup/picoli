@@ -40,18 +40,7 @@ fn finish_png(
     strength: Strength,
 ) -> Result<Candidate, Error> {
     let mut candidates = vec![candidate];
-    quality::refine_png_candidates(source, &mut candidates, strength)?;
-    let pixels = u64::from(reference.pixels.width()) * u64::from(reference.pixels.height());
-    if pixels <= 300_000 {
-        quality::refine_png_rate_candidates(
-            source,
-            reference,
-            analysis,
-            &mut candidates,
-            strength,
-        )?;
-    }
-    quality::refine_png_deflate_fast(source, reference, analysis, &mut candidates, strength)?;
+    quality::finish_png_candidates(source, reference, analysis, &mut candidates, strength)?;
     let selected = quality::best(candidates.iter(), strength)
         .ok_or(Error::Argument("no candidate meets error bounds"))?;
     let index = candidates

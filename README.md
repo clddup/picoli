@@ -29,6 +29,8 @@ cargo build --release -p picoli-cli
 
 输出目录必须不存在。目录内包含 `selected.jpg` 或 `selected.png`、候选文件和 `report.json`，原图不会被覆盖。没有更小且满足当前误差限制的候选时，保留原文件。
 
+CLI 的 `optimize` 与 WASM 默认接口使用同一套候选搜索、筛选和后处理流程。CLI 可以并行计算，但按固定顺序采纳结果。`report.json` 中的 `candidates` 记录实际保留的候选，`rejected_profiles` 不含被提前跳过的配置。需要逐项检查 PNG 配置时，可使用 [ratio_probe profiles](scripts/README.md#diagnose-search-and-finishing-losses-locally)。
+
 调整压缩强度、线程数和内存预算：
 
 ```sh

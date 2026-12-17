@@ -1,9 +1,6 @@
 use super::{Args, sha256, write_new};
 use picoli_core::{
     MAX_INPUT_BYTES,
-    analysis::Analysis,
-    decode_with_budget,
-    optimize::{self, Candidate},
     quality::{self, Strength},
 };
 use rayon::prelude::*;
@@ -11,8 +8,21 @@ use std::{
     error::Error,
     fs::{self, File},
     io::Read,
+    path::Path,
     time::Instant,
 };
+
+struct Parallel(rayon::ThreadPool);
+
+impl quality::SearchExecutor for Parallel {
+    fn workers(&self) -> usize {
+        self.0.current_num_threads()
+    }
+
+    fn map<I: Sync, T: Send>(&self, jobs: &[I], run: impl Fn(&I) -> T + Sync) -> Vec<T> {
+        self.0.install(|| jobs.par_iter().map(&run).collect())
+    }
+}
 
 pub(super) fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
@@ -22,95 +32,26 @@ pub(super) fn run(args: Args) -> Result<(), Box<dyn Error>> {
         .take((MAX_INPUT_BYTES + 1) as u64)
         .read_to_end(&mut source)?;
     let host_memory = super::resources::memory_budget(args.memory_mib)?;
-    let reference = decode_with_budget(&source, host_memory.budget_bytes)?;
-    let plan = picoli_core::resources::Plan::with_metadata(
-        reference.pixels.width(),
-        reference.pixels.height(),
-        source.len(),
-        reference.jpeg_metadata.len(),
-        host_memory.budget_bytes,
-        args.jobs,
-    )?;
-    let analysis = Analysis::for_reference(&reference, host_memory.budget_bytes)?;
-    let jobs = optimize::jobs(reference.source_format)?;
-    let threads = plan.workers.min(jobs.len().max(1));
+    let input = quality::Compression::new(&source, strength, host_memory.budget_bytes)?;
+    let reference = input.reference();
+    let plan = input.worker_plan(args.jobs)?;
+    let threads = plan.workers;
     if let Some(parent) = args.output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     fs::create_dir(&args.output)?;
     eprintln!(
-        "Strength {}%; {} {} search jobs, {threads} workers; no file-size target",
+        "Strength {}%; {} search, {threads} workers; no file-size target",
         strength.percent(),
-        jobs.len(),
         reference.source_format
     );
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()?;
-    let evaluated: Result<Vec<Option<Candidate>>, picoli_core::Error> = pool.install(|| {
-        jobs.par_iter()
-            .map(|&job| quality::run_job(&reference, &analysis, job, strength))
-            .collect()
-    });
-    let evaluated = evaluated?;
-    let rejected: Vec<_> = jobs
-        .iter()
-        .zip(&evaluated)
-        .filter(|(_, c)| c.is_none())
-        .map(|(job, _)| format!("{job:?}"))
-        .collect();
-    let mut results = vec![quality::original(&reference, &analysis, &source)?];
-    for mut candidate in evaluated.into_iter().flatten() {
-        quality::preserve_png_density(&source, &mut candidate)?;
-        results.push(candidate);
-    }
-    if reference.source_format == "jpeg" {
-        quality::refine_jpeg_scan_huffman_candidates(
-            &reference,
-            &analysis,
-            &mut results,
-            strength,
-        )?;
-        quality::finish_jpeg_candidates(&source, &reference, &analysis, &mut results, strength)?;
-    } else {
-        quality::finish_png_candidates(&source, &reference, &analysis, &mut results, strength)?;
-    }
-    let extension = if reference.source_format == "jpeg" {
-        "jpg"
-    } else {
-        "png"
-    };
-    for c in &results {
-        write_new(
-            &args.output.join(format!("{}.{}", c.id, extension)),
-            &c.data,
-        )?;
-    }
-    let selected =
-        quality::best(results.iter(), strength).ok_or("no candidate meets error bounds")?;
-    quality::verify_transparency(&reference, &selected.data, host_memory.budget_bytes)?;
-    write_new(
-        &args.output.join(format!("selected.{extension}")),
-        &selected.data,
-    )?;
-    let report = serde_json::json!({
-        "status":"experimental_default_not_perceptually_calibrated", "production_eligible":false,
-        "strength_percent":strength.percent(), "error_limits":strength.limits(),
-        "threads":threads,"host_memory":host_memory,"resource_plan":plan,
-        "resource_measurement":"estimates_not_peak_RSS",
-        "elapsed_ms":start.elapsed().as_millis(),
-        "source":{"sha256":sha256(&source),"bytes":source.len(),"format":reference.source_format,"dimensions":reference.pixels.dimensions()},
-        "selected":{"id":selected.id,"bytes":selected.bytes,"sha256":sha256(&selected.data),"parameters":selected.parameters,"score":selected.score},
-        "candidates":results,"rejected_profiles":rejected,
-        "transparency":"per_pixel_alpha_preserved_no_matte; encoded_alpha_checked_when_present",
-        "has_transparency":reference.alpha.is_some(),
-        "quality_gate":"proxy_limits_met_human_equivalence_not_proven", "tinypng":"not_evaluated",
-        "selection":"smallest same-format file within predeclared strength error bounds; original retained as exact fallback; no target byte count"
-    });
-    write_new(
-        &args.output.join("report.json"),
-        &serde_json::to_vec_pretty(&report)?,
-    )?;
+    let search = input.search(&Parallel(pool))?;
+    write_images(&args.output, &search)?;
+    write_report(&args.output, &input, &search, &host_memory, &plan, start)?;
+    let selected = search.selected();
     println!(
         "{}: {} -> {} bytes, {}, strength {}%",
         reference.source_format,
@@ -124,6 +65,59 @@ pub(super) fn run(args: Args) -> Result<(), Box<dyn Error>> {
         args.output.display()
     );
     Ok(())
+}
+
+fn write_images(output: &Path, search: &quality::SearchResult) -> Result<(), Box<dyn Error>> {
+    let selected = search.selected();
+    let extension = if selected.format() == "jpeg" {
+        "jpg"
+    } else {
+        "png"
+    };
+    for c in search.candidates() {
+        write_new(&output.join(format!("{}.{}", c.id, extension)), &c.data)?;
+    }
+    write_new(
+        &output.join(format!("selected.{extension}")),
+        &selected.data,
+    )
+}
+
+fn write_report(
+    output: &Path,
+    input: &quality::Compression<'_>,
+    search: &quality::SearchResult,
+    host_memory: &super::resources::HostMemory,
+    plan: &picoli_core::resources::Plan,
+    start: Instant,
+) -> Result<(), Box<dyn Error>> {
+    let reference = input.reference();
+    let results = search.candidates();
+    let selected = search.selected();
+    let rejected: Vec<_> = search
+        .rejected()
+        .iter()
+        .map(|job| format!("{job:?}"))
+        .collect();
+    let strength = input.strength();
+    let report = serde_json::json!({
+        "status":"experimental_default_not_perceptually_calibrated", "production_eligible":false,
+        "strength_percent":strength.percent(), "error_limits":strength.limits(),
+        "threads":plan.workers,"host_memory":host_memory,"resource_plan":plan,
+        "resource_measurement":"estimates_not_peak_RSS",
+        "elapsed_ms":start.elapsed().as_millis(),
+        "source":{"sha256":sha256(input.source()),"bytes":input.source().len(),"format":reference.source_format,"dimensions":reference.pixels.dimensions()},
+        "selected":{"id":selected.id,"bytes":selected.bytes,"sha256":sha256(&selected.data),"parameters":selected.parameters,"score":selected.score},
+        "candidates":results,"rejected_profiles":rejected,
+        "transparency":"per_pixel_alpha_preserved_no_matte; encoded_alpha_checked_when_present",
+        "has_transparency":reference.alpha.is_some(),
+        "quality_gate":"proxy_limits_met_human_equivalence_not_proven", "tinypng":"not_evaluated",
+        "selection":"smallest same-format file within predeclared strength error bounds; original retained as exact fallback; no target byte count"
+    });
+    write_new(
+        &output.join("report.json"),
+        &serde_json::to_vec_pretty(&report)?,
+    )
 }
 
 #[cfg(test)]

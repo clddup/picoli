@@ -1,8 +1,11 @@
-//! Two RGB lattices offset by (5,5,5). Use a bounded local search only on
+//! Two RGB lattices offset by half a cell. Use a bounded local search only on
 //! opaque photos whose existing step-8 trial already passes quality checks.
 use crate::{
-    Reference,
+    Error, Reference,
     analysis::{Analysis, Score},
+    optimize::{Candidate, Parameters},
+    palette,
+    png_encode::lattice,
     quality::Limits,
 };
 use image::RgbImage;
@@ -29,19 +32,19 @@ struct Cell {
     first: [i16; 3],
 }
 
-fn table() -> Option<(Vec<Cell>, Vec<Choice>)> {
-    let mut tab = buffer::<Cell>(1000)?;
+fn table<const N: usize>() -> Option<(Vec<Cell>, Vec<Choice>)> {
+    let mut tab = buffer::<Cell>(N * N * N)?;
     // Each phase contributes all 13^3 displacements in [-6, 6]^3 once.
     let mut choices = Vec::new();
     choices.try_reserve_exact(2 * 13usize.pow(3)).ok()?;
     for (i, cell) in tab.iter_mut().enumerate() {
-        let s = [i / 100, i / 10 % 10, i % 10].map(|v| v as i32);
+        let s = [i / (N * N), i / N % N, i % N].map(|v| v as i32);
         let mut best = i32::MAX;
         cell.start = choices.len() as u16;
-        for off in [0, 5] {
-            let lo = s.map(|v| if v < off { off - 10 - v } else { off - v });
+        for off in [0, (N / 2) as i32] {
+            let lo = s.map(|v| if v < off { off - N as i32 - v } else { off - v });
             for m in 0..8 {
-                let e = [0, 1, 2].map(|k| lo[k] + ((m >> k) & 1) * 10);
+                let e = [0, 1, 2].map(|k| lo[k] + ((m >> k) & 1) * N as i32);
                 let [r, g, b] = e;
                 if r.abs().max(g.abs()).max(b.abs()) > 6 {
                     continue;
@@ -70,8 +73,10 @@ fn px(src: &[u8], i: usize) -> [i16; 3] {
 }
 
 #[inline(always)]
-fn cell(src: &[u8], i: usize) -> usize {
-    (src[i] % 10) as usize * 100 + (src[i + 1] % 10) as usize * 10 + (src[i + 2] % 10) as usize
+fn cell<const N: usize>(src: &[u8], i: usize) -> usize {
+    (src[i] % N as u8) as usize * N * N
+        + (src[i + 1] % N as u8) as usize * N
+        + (src[i + 2] % N as u8) as usize
 }
 
 #[inline(always)]
@@ -84,130 +89,149 @@ fn benefit(q: [i16; 3], v: [i16; 3]) -> i32 {
         + (y == z) as i32
 }
 
+fn shifted<const N: usize>(i: usize, [a, b, c]: [usize; 3]) -> usize {
+    (i / (N * N) + a) % N * N * N + (i / N + b) % N * N + (i + c) % N
+}
+
 // Estimate a phase from the entire image. Penalize systematic color shifts.
-fn align(src: &[u8], tab: &[Cell]) -> [u8; 3] {
-    let mut hist = [0i32; 1000];
+fn align<const N: usize>(src: &[u8], tab: &[Cell]) -> [usize; 3] {
+    let mut counts = [[[0i32; N]; N]; N];
+    let hist = counts.as_flattened_mut().as_flattened_mut();
     let mut n = 0i64;
     for i in (0..src.len() / 3).step_by((src.len() / 3).div_ceil(16_384)) {
         let p = px(src, 3 * i);
         if p.iter().all(|v| (6..=249).contains(v)) {
-            hist[cell(src, 3 * i)] += 1;
+            hist[cell::<N>(src, 3 * i)] += 1;
             n += 1;
         }
     }
     if n < 1024 {
         return [0; 3];
     }
-    // Shifting all three axes by five exchanges the two phases.
+    // A half-cell shift along all three axes exchanges the two phases.
     let mut best = i64::MAX;
     let mut phase = [0; 3];
-    for a in 0..10 {
-        for b in 0..5 {
-            for c in 0..10 {
-                let mut drift = [0i64; 3];
-                let mut sum = 0i64;
-                for (i, &count) in hist.iter().enumerate() {
-                    if count == 0 {
-                        continue;
-                    }
-                    let j = (i / 100 + a) % 10 * 100 + (i / 10 + b) % 10 * 10 + (i + c) % 10;
-                    let e = tab[j].first;
-                    let [r, g, z] = e.map(i64::from);
-                    let y = (77 * r + 150 * g + 29 * z + 32) >> 6;
-                    sum += i64::from(count)
-                        * (3 * (r * r + g * g + z * z)
-                            + y * y / 2
-                            + (r - z).pow(2)
-                            + (2 * g - r - z).pow(2) / 4);
-                    for k in 0..3 {
-                        drift[k] += i64::from(count) * i64::from(e[k]);
-                    }
-                }
-                // Keep the neutral lattice unless it predicts a visible color cast.
-                if a == 0 && b == 0 && c == 0 && drift.iter().all(|e| e.abs() * 4 <= n) {
-                    return [0; 3];
-                }
-                let value = sum * n
-                    + 6 * drift.iter().map(|e| e * e).sum::<i64>()
-                    + if a == 0 && b == 0 && c == 0 { 0 } else { n * n };
-                if value < best {
-                    phase = [a as u8, b as u8, c as u8];
-                    best = value;
-                }
+    for index in 0..N * N * N / 2 {
+        let offset = [index / (N * N / 2), index / N % (N / 2), index % N];
+        let mut drift = [0i64; 3];
+        let mut sum = 0i64;
+        for (i, &count) in hist.iter().enumerate() {
+            if count == 0 {
+                continue;
             }
+            let j = shifted::<N>(i, offset);
+            let e = tab[j].first;
+            let [r, g, z] = e.map(i64::from);
+            let y = (77 * r + 150 * g + 29 * z + 32) >> 6;
+            sum += i64::from(count)
+                * (3 * (r * r + g * g + z * z)
+                    + y * y / 2
+                    + (r - z).pow(2)
+                    + (2 * g - r - z).pow(2) / 4);
+            for k in 0..3 {
+                drift[k] += i64::from(count) * i64::from(e[k]);
+            }
+        }
+        // Keep the neutral lattice unless it predicts a visible color cast.
+        if index == 0 && drift.iter().all(|e| e.abs() * 4 <= n) {
+            return [0; 3];
+        }
+        let value = sum * n
+            + 6 * drift.iter().map(|e| e * e).sum::<i64>()
+            + if index == 0 { 0 } else { n * n };
+        if value < best {
+            phase = offset;
+            best = value;
         }
     }
     phase
 }
 
-fn quantize(src: &[u8], w: usize, base: &[Cell], choices: &[Choice]) -> Option<Vec<u8>> {
+fn quantize<const N: usize>(
+    src: &[u8],
+    w: usize,
+    base: &[Cell],
+    choices: &[Choice],
+) -> Option<Vec<u8>> {
     let mut dst = buffer(src.len())?;
-    let [r, g, b] = align(src, base).map(usize::from);
+    let offset = align::<N>(src, base);
     let mut tab = buffer::<Cell>(base.len())?;
     for (i, entry) in tab.iter_mut().enumerate() {
-        *entry = base[(i / 100 + r) % 10 * 100 + (i / 10 + g) % 10 * 10 + (i + b) % 10];
+        *entry = base[shifted::<N>(i, offset)];
     }
     let stride = w * 3;
     let len = src.len();
     for i in (0..len).step_by(3) {
-        let e = tab[cell(src, i)].first;
+        let e = tab[cell::<N>(src, i)].first;
         for k in 0..3 {
             dst[i + k] = (src[i + k] as i16 + e[k]).clamp(0, 255) as u8;
         }
     }
-    // Sweep in both directions to avoid favoring left and upper neighbors.
-    for pass in 0..2 {
+    // Wider cells have fewer legal choices. A single forward sweep
+    // uses all four neighbors, including the provisional right/lower ones.
+    let passes = if N == 12 { 1 } else { 2 };
+    for pass in 0..passes {
         for idx in 0..len / 3 {
             let i = if pass == 0 {
                 idx * 3
             } else {
                 len - idx * 3 - 3
             };
-            let p = px(src, i);
-            let c = tab[cell(src, i)];
-            let a = if i % stride > 0 { i - 3 } else { i };
-            let b = if i >= stride { i - stride } else { i };
-            let d = if i % stride + 3 < stride { i + 3 } else { i };
-            let f = if i + stride < len { i + stride } else { i };
-            // Keep all equal connected source neighbors on the same phase.
-            if (a != i && px(src, a) == p)
-                || (b != i && px(src, b) == p)
-                || (d != i && px(src, d) == p)
-                || (f != i && px(src, f) == p)
-            {
-                continue;
-            }
-            let va = px(&dst, a);
-            let vb = px(&dst, b);
-            let vd = px(&dst, d);
-            let vf = px(&dst, f);
-            let err = [0, 1, 2].map(|k| {
-                va[k] + vb[k] + vd[k] + vf[k]
-                    - src[a + k] as i16
-                    - src[b + k] as i16
-                    - src[d + k] as i16
-                    - src[f + k] as i16
-            });
-            let mut best = i32::MAX;
-            let mut winner = p;
-            for x in &choices[c.start as usize..(c.start + c.n) as usize] {
-                let q = [0, 1, 2].map(|k| p[k] + x.e[k]);
-                let bonus = benefit(q, va) + benefit(q, vb) + benefit(q, vd) + benefit(q, vf);
-                let dot = x.e[0] * err[0] + x.e[1] * err[1] + x.e[2] * err[2];
-                // Correlated errors preserve gradients; matching channel deltas
-                // make repeated residuals cheaper for Sub and Paeth.
-                let cost = 2 * x.cost - i32::from(dot) - 20 * bonus;
-                if cost < best {
-                    best = cost;
-                    winner = q;
-                }
-            }
-            for k in 0..3 {
-                dst[i + k] = winner[k].clamp(0, 255) as u8;
-            }
+            let c = tab[cell::<N>(src, i)];
+            improve_pixel::<N>(src, &mut dst, i, stride, c, choices);
         }
     }
     Some(dst)
+}
+
+fn improve_pixel<const N: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    i: usize,
+    stride: usize,
+    c: Cell,
+    choices: &[Choice],
+) {
+    let p = px(src, i);
+    let len = src.len();
+    let a = if i.is_multiple_of(stride) { i } else { i - 3 };
+    let b = if i >= stride { i - stride } else { i };
+    let d = if i % stride + 3 < stride { i + 3 } else { i };
+    let f = if i + stride < len { i + stride } else { i };
+    // Keep all equal connected source neighbors on the same phase.
+    if (a != i && px(src, a) == p)
+        || (b != i && px(src, b) == p)
+        || (d != i && px(src, d) == p)
+        || (f != i && px(src, f) == p)
+    {
+        return;
+    }
+    let [va, vb, vd, vf] = [a, b, d, f].map(|j| px(dst, j));
+    let err = [0, 1, 2].map(|k| {
+        va[k] + vb[k] + vd[k] + vf[k]
+            - src[a + k] as i16
+            - src[b + k] as i16
+            - src[d + k] as i16
+            - src[f + k] as i16
+    });
+    let mut best = i32::MAX;
+    let mut winner = p;
+    for x in &choices[c.start as usize..(c.start + c.n) as usize] {
+        let q = [0, 1, 2].map(|k| p[k] + x.e[k]);
+        let bonus = benefit(q, va) + benefit(q, vb) + benefit(q, vd) + benefit(q, vf);
+        let dot = x.e[0] * err[0] + x.e[1] * err[1] + x.e[2] * err[2];
+        // Correlated errors preserve gradients; matching channel deltas
+        // make repeated residuals cheaper for Sub and Paeth.
+        let (correlation, reward) = if N == 12 { (3, 40) } else { (1, 20) };
+        let cost = 2 * x.cost - correlation * i32::from(dot) - reward * bonus;
+        if cost < best {
+            best = cost;
+            winner = q;
+        }
+    }
+    for k in 0..3 {
+        dst[i + k] = winner[k].clamp(0, 255) as u8;
+    }
 }
 
 // The small preview operates on four concatenated 4-row strips. The final
@@ -254,7 +278,7 @@ pub(super) fn try_twin(
     analysis: &Analysis,
     old: &RgbImage,
     limits: Limits,
-) -> Option<(RgbImage, Score)> {
+) -> Result<Option<Candidate>, Error> {
     let (width, height) = old.dimensions();
     let (w, h) = (width as usize, height as usize);
     let src = reference.pixels.as_raw();
@@ -265,25 +289,72 @@ pub(super) fn try_twin(
         || super::has_flat_runs(src, w)
         || super::grid::has_ramp(&reference.pixels)
     {
-        return None;
+        return Ok(None);
     }
-    let (cells, choices) = table()?;
+    // Only spend the extra error budget at default or higher strength.
+    // Keep the original lattice for tight budgets or a rejected wider grid.
+    if limits.pixel >= crate::quality::Strength::default().limits().pixel
+        && analysis.memory_budget_bytes >= crate::resources::DEFAULT_MEMORY_BYTES
+        && let Some((trial, score)) = attempt::<12>(reference, analysis, old, limits)?
+    {
+        let (data, zlib_bytes) = lattice::encode(&trial)?;
+        return Ok(Some(Candidate {
+            id: "png-twin-lattice-12-direct-packed".into(),
+            parameters: Parameters::PngDeflatePacked {
+                policy: lattice::POLICY,
+                zlib_bytes,
+            },
+            bytes: data.len(),
+            data,
+            score,
+        }));
+    }
+    let Some((trial, score)) = attempt::<10>(reference, analysis, old, limits)? else {
+        return Ok(None);
+    };
+    let (data, filter) = palette::encode_truecolor(reference, &trial)?;
+    Ok(Some(Candidate {
+        id: "png-twin-lattice".into(),
+        parameters: Parameters::PngTwinLattice { filter },
+        bytes: data.len(),
+        data,
+        score,
+    }))
+}
+
+fn attempt<const N: usize>(
+    reference: &Reference,
+    analysis: &Analysis,
+    old: &RgbImage,
+    limits: Limits,
+) -> Result<Option<(RgbImage, Score)>, Error> {
+    let Some(out) = trial::<N>(reference.pixels.as_raw(), old) else {
+        return Ok(None);
+    };
+    let Some(score) = analysis.score_with_limits(&out, limits)? else {
+        return Ok(None);
+    };
+    Ok(limits.accepts(&score).then_some((out, score)))
+}
+
+fn trial<const N: usize>(src: &[u8], old: &RgbImage) -> Option<RgbImage> {
+    let (width, height) = old.dimensions();
+    let (w, h) = (width as usize, height as usize);
+    let (cells, choices) = table::<N>()?;
     // Reject weak candidates before allocating a second full RGB plane.
     {
-        let trial = quantize(&sample(src, w, h)?, w, &cells, &choices)?;
+        let trial = quantize::<N>(&sample(src, w, h)?, w, &cells, &choices)?;
         if price(&trial, w, 16, 1, 16)? * 100
             > price(&sample(old.as_raw(), w, h)?, w, 16, 1, 16)? * 98
         {
             return None;
         }
     }
-    let out = quantize(src, w, &cells, &choices)?;
+    let out = quantize::<N>(src, w, &cells, &choices)?;
     if price(&out, w, h, 4, 12)? * 100 > price(old.as_raw(), w, h, 4, 12)? * 98 {
         return None;
     }
-    let out = RgbImage::from_raw(width, height, out)?;
-    let score = analysis.score_with_limits(&out, limits).ok()??;
-    limits.accepts(&score).then_some((out, score))
+    RgbImage::from_raw(width, height, out)
 }
 
 #[cfg(test)]
@@ -291,8 +362,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_lattice_respects_memory_and_full_resolution_limits() {
+        let mut seed = 37u32;
+        let reference = Reference {
+            pixels: RgbImage::from_fn(512, 256, |_, _| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let [_, r, g, b] = seed.to_le_bytes();
+                image::Rgb([r, g, b])
+            }),
+            alpha: None,
+            source_format: "png",
+            jpeg_metadata: Default::default(),
+        };
+        // Use an unquantized control so the rate gate admits both grids.
+        let run = |budget, limits| {
+            let analysis = Analysis::for_reference(&reference, budget).unwrap();
+            try_twin(&reference, &analysis, &reference.pixels, limits)
+                .unwrap()
+                .unwrap()
+        };
+        let budget = crate::resources::DEFAULT_MEMORY_BYTES;
+        let limits = crate::quality::Strength::new(100).unwrap().limits();
+        let packed = run(budget, limits);
+        assert!(matches!(
+            packed.parameters,
+            Parameters::PngDeflatePacked { .. }
+        ));
+        let fallback = run(budget / 2, limits);
+        assert!(matches!(
+            fallback.parameters,
+            Parameters::PngTwinLattice { .. }
+        ));
+        assert!(fallback.score.worst_tile_error < packed.score.worst_tile_error);
+        let tighter = Limits {
+            tile: fallback.score.worst_tile_error,
+            ..limits
+        };
+        assert_eq!(run(budget, tighter).data, fallback.data);
+    }
+
+    #[test]
     fn every_residue_has_a_bounded_nearest_choice() {
-        let (cells, choices) = table().unwrap();
+        check_table::<10>();
+        check_table::<12>();
+    }
+
+    fn check_table<const N: usize>() {
+        let (cells, choices) = table::<N>().unwrap();
         assert_eq!(choices.len(), 2 * 13usize.pow(3));
         for cell in cells {
             let range = &choices[cell.start as usize..(cell.start + cell.n) as usize];
@@ -303,7 +419,12 @@ mod tests {
 
     #[test]
     fn sweeps_preserve_equal_neighbors_and_bound_channels() {
-        let (cells, choices) = table().unwrap();
+        check_sweeps::<10>();
+        check_sweeps::<12>();
+    }
+
+    fn check_sweeps<const N: usize>() {
+        let (cells, choices) = table::<N>().unwrap();
         let w = 129;
         let mut seed = 13u32;
         let mut src = vec![0u8; w * 131 * 3];
@@ -315,7 +436,7 @@ mod tests {
             src.copy_within(i..i + 3, i + 3 * w);
             src.copy_within(i..i + 3, i + 3);
         }
-        let dst = quantize(&src, w, &cells, &choices).unwrap();
+        let dst = quantize::<N>(&src, w, &cells, &choices).unwrap();
         assert_ne!(src, dst);
         assert!(src.iter().zip(&dst).all(|(a, b)| a.abs_diff(*b) <= 6));
         for i in (0..src.len()).step_by(3) {

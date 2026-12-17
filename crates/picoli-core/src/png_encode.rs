@@ -1,6 +1,8 @@
 //! Fast PNG chunk serialization and scanline filtering backed by `libdeflater`.
 //! Replaces `png`/`miniz_oxide` deflate overhead while producing standard RFC 2083 PNGs.
 
+pub(crate) mod lattice;
+
 use crate::Error;
 use crc32fast::Hasher;
 use libdeflater::{CompressionLvl, Compressor};
@@ -328,6 +330,14 @@ pub(crate) fn encode_with_filter_stats(
         }
     }
 
+    encode_filtered(filtered, layout, level)
+}
+
+fn encode_filtered(
+    filtered: Vec<u8>,
+    layout: PngLayout<'_>,
+    level: u8,
+) -> Result<(Vec<u8>, usize), Error> {
     let color_byte = match layout.color_type {
         png::ColorType::Grayscale => 0u8,
         png::ColorType::Rgb => 2,
@@ -356,7 +366,7 @@ pub(crate) fn encode_with_filter_stats(
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&layout.width.to_be_bytes());
     ihdr[4..8].copy_from_slice(&layout.height.to_be_bytes());
-    ihdr[8] = bit_depth;
+    ihdr[8] = layout.depth as u8;
     ihdr[9] = color_byte;
 
     let extra = match layout.indexed {

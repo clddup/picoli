@@ -104,7 +104,17 @@ pub fn finish_png_candidates(
     let pixels = u64::from(reference.pixels.width()) * u64::from(reference.pixels.height());
     // Graph ordering discards all incoming filters. Avoid a full prefix
     // search for opaque palettes that will be priced again by the graph.
-    let indexed = best(candidates.iter(), strength).is_some_and(|winner| {
+    let skip_prefix = best(candidates.iter(), strength).is_some_and(|winner| {
+        // Direct lattice packing has already priced filters per strip.
+        if matches!(
+            winner.parameters,
+            Parameters::PngDeflatePacked {
+                policy: crate::png_encode::lattice::POLICY,
+                ..
+            }
+        ) {
+            return true;
+        }
         let Parameters::Png { colors, .. } = winner.parameters else {
             return false;
         };
@@ -112,7 +122,7 @@ pub fn finish_png_candidates(
         reference.alpha.is_none()
             && crate::png_rate::graph::eligible(w as usize, h as usize, colors)
     });
-    if pixels <= 300_000 && !indexed {
+    if pixels <= 300_000 && !skip_prefix {
         refine_png_rate_candidates(source, reference, analysis, candidates, strength)?;
     }
     refine_png_deflate_fast(source, reference, analysis, candidates, strength)

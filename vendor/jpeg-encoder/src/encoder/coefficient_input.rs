@@ -2,7 +2,7 @@
 use super::{
     AlignedBlock, ChromaSubsamplingMethod, DefaultOperations, Encoder, EncodingError, ImageBuffer,
     JfifWrite, JpegColorType, Marker, Operations, QuantizationTable, QuantizationTableType,
-    RgbImage, SamplingFactor, ZIGZAG, get_block, get_block_averaged,
+    RgbImage, SamplingFactor, ZIGZAG, get_block, get_block_averaged, optimized_scan,
 };
 use alloc::{boxed::Box, vec::Vec};
 mod rate_model;
@@ -270,7 +270,7 @@ impl<W: JfifWrite> Encoder<W> {
     /// Compare split luma against successive approximation without changing
     /// the coefficients. Returns the number of refinement scans (zero when
     /// the split wins or restarts preclude refinement). The initial AC partition is
-    /// selected by encoded length, with no DC or chroma changes.
+    /// selected by encoded length, including an optional chroma AC split.
     pub fn encode_quantized_adaptive_luma(
         self,
         image: QuantizedImage<'_>,
@@ -435,7 +435,7 @@ impl<W: JfifWrite> Encoder<W> {
         // All layouts, lengths and coding categories checked before any header.
         self.init_components(image.color_type);
         let report = if matches!(plan, ScanPlan::Optimal) {
-            Some(super::optimized_scan::plan(
+            Some(optimized_scan::plan(
                 &self.components,
                 &blocks,
                 self.restart_interval.unwrap_or(0),
@@ -465,21 +465,19 @@ impl<W: JfifWrite> Encoder<W> {
                     }
                     _ => &[(1, 64)],
                 };
-                if i == 0
-                    && matches!(plan, ScanPlan::SplitLuma { refine: true, .. })
+                if matches!(plan, ScanPlan::SplitLuma { refine: true, .. })
                     && self.restart_interval.unwrap_or(0) == 0
                 {
-                    let bits = if bands[0].1 == 10 { 2 } else { 1 };
-                    if let Some(ac) = super::optimized_scan::successive::smaller(
-                        component, &blocks[i], bands, bits,
-                    ) {
+                    if let Some((ac, bits)) =
+                        optimized_scan::successive::adaptive(component, &blocks[i], bands, i == 0)
+                    {
                         self.writer.write(&ac)?;
-                        refinement_bits = bits;
+                        refinement_bits += bits;
                         continue;
                     }
                 }
                 for &(start, end) in bands {
-                    super::optimized_scan::write_band(
+                    optimized_scan::write_band(
                         &mut self.writer,
                         component,
                         &blocks[i],

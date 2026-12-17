@@ -1,4 +1,4 @@
-//! Optional progressive JPEG luma AC refinement, without restart intervals.
+//! Adaptive progressive JPEG AC scans, without restart intervals.
 //! One or two initial scans transmit coarse magnitudes. Later scans send signs for
 //! newly significant coefficients and correction bits for existing ones.
 use super::{
@@ -152,7 +152,7 @@ struct Trial<'a> {
 impl JfifWrite for Trial<'_> {
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), EncodingError> {
         if bytes.len() > self.limit - self.data.len() {
-            return Err(EncodingError::InvalidConfiguration("Luma trial size limit"));
+            return Err(EncodingError::InvalidConfiguration("AC trial size limit"));
         }
         self.data.extend_from_slice(bytes);
         Ok(())
@@ -182,42 +182,59 @@ fn byte_floor(blocks: &[AlignedBlock], start: usize, end: usize) -> usize {
     31 + table.values().len() + payload.div_ceil(8)
 }
 
-/// Try both coarse layouts in a single bounded buffer; they share the same
-/// refinement stream. Keep the original bands on ties or scratch exhaustion.
-pub(in crate::encoder) fn smaller(
+// Each layout includes the actual DHT/SOS, padding and byte stuffing. Append
+// a challenger after the incumbent, stopping as soon as it cannot win.
+fn best_initial(
+    component: &Component,
+    blocks: &[AlignedBlock],
+    shift: u8,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    let cuts = match shift {
+        0 => [64, 3, 6], // Chroma: prefer the original single band on ties.
+        1 => [6, 3, 10],
+        _ => [6, 64, 3],
+    };
+    let mut data = Vec::new();
+    data.try_reserve_exact(limit).ok()?;
+    let encode = |data: &mut Vec<u8>, cut: usize, limit| {
+        let mut writer = JfifWriter::new(Trial { data, limit });
+        write_initial_band(&mut writer, component, blocks, 1, cut, 0, shift)?;
+        if cut < 64 {
+            write_initial_band(&mut writer, component, blocks, cut, 64, 0, shift)?;
+        }
+        Ok::<_, EncodingError>(())
+    };
+    encode(&mut data, cuts[0], limit).ok()?;
+    for cut in &cuts[1..] {
+        let base = data.len();
+        let cap = limit.min(base.checked_mul(2)? - 1);
+        if encode(&mut data, *cut, cap).is_ok() {
+            data.drain(..base);
+        } else {
+            data.truncate(base);
+        }
+    }
+    Some(data)
+}
+
+pub(in crate::encoder) fn adaptive(
     component: &Component,
     blocks: &[AlignedBlock],
     bands: &[(u8, u8)],
-    shift: u8,
-) -> Option<Vec<u8>> {
+    luma: bool,
+) -> Option<(Vec<u8>, u8)> {
+    let scratch = blocks.len().checked_mul(128)?;
+    if !luma {
+        return best_initial(component, blocks, 0, scratch).map(|data| (data, 0));
+    }
+    let shift = if bands[0].1 == 10 { 2 } else { 1 };
     let bound: usize = bands
         .iter()
         .map(|&(a, b)| byte_floor(blocks, a as usize, b as usize))
         .sum();
-    let limit = bound.checked_mul(2)?.min(blocks.len().checked_mul(128)?);
-    let mut data = Vec::new();
-    data.try_reserve_exact(limit).ok()?;
-    let coarse = |data: &mut Vec<u8>, cut: usize, limit| {
-        let mut writer = JfifWriter::new(Trial { data, limit });
-        write_initial_band(&mut writer, component, blocks, 1, cut, 0, shift).ok()?;
-        if cut < 64 {
-            write_initial_band(&mut writer, component, blocks, cut, 64, 0, shift).ok()?;
-        }
-        Some(())
-    };
-    coarse(&mut data, 6, limit)?;
-    let base = data.len();
-    if coarse(
-        &mut data,
-        if shift == 2 { 64 } else { 3 },
-        limit.min(base.checked_mul(2)? - 1),
-    )
-    .is_some()
-    {
-        data.drain(..base);
-    } else {
-        data.truncate(base);
-    }
+    let limit = bound.checked_mul(2)?.min(scratch);
+    let mut data = best_initial(component, blocks, shift, limit)?;
     let mut writer = JfifWriter::new(Trial {
         data: &mut data,
         limit,
@@ -234,7 +251,7 @@ pub(in crate::encoder) fn smaller(
             return None;
         }
     }
-    Some(data)
+    Some((data, shift))
 }
 
 #[cfg(test)]

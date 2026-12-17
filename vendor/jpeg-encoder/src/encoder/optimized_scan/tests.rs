@@ -294,3 +294,60 @@ fn invalid_optimization_configuration_returns_before_any_header() {
     );
     assert!(bytes.is_empty());
 }
+
+#[test]
+fn adaptive_chroma_splits_only_when_real_scan_bytes_win() {
+    let q = [1; 64];
+    let flat = vec![0i16; 64 * 32 * 32];
+    let mut chroma = flat.clone();
+    for (i, block) in chroma.chunks_exact_mut(64).enumerate() {
+        block[1] = (i % 63) as i16 - 31;
+        block[8] = (i % 29) as i16 - 14;
+        for k in [2, 9, 16, 17, 24] {
+            block[k] = if i % 3 == 0 { -1 } else { 1 };
+        }
+    }
+    for (plane, wins) in [(&flat, false), (&chroma, true)] {
+        let components = [&flat, plane, plane].map(|coefficients| QuantizedComponent {
+            horizontal_sampling_factor: 1,
+            vertical_sampling_factor: 1,
+            quantization_table: &q,
+            block_width: 32,
+            block_height: 32,
+            coefficients,
+        });
+        let encode = |adaptive| {
+            let image = QuantizedImage {
+                width: 256,
+                height: 256,
+                color_type: JpegColorType::Ycbcr,
+                components: &components,
+            };
+            let mut bytes = Vec::new();
+            let mut encoder = Encoder::new(&mut bytes, 100);
+            encoder.set_progressive_scans(4);
+            encoder.set_optimized_huffman_tables(true);
+            encoder.set_progressive_eob_runs(true);
+            encoder.set_progressive_scan_huffman(true);
+            if adaptive {
+                encoder
+                    .encode_quantized_adaptive_luma(image, [10, 42])
+                    .unwrap();
+            } else {
+                encoder
+                    .encode_quantized_split_luma(image, [10, 42])
+                    .unwrap();
+            }
+            bytes
+        };
+        let (base, trial) = (encode(false), encode(true));
+        assert!(trial.len() <= base.len());
+        assert_eq!(trial.len() < base.len(), wins);
+        let decode = |b| {
+            jpeg_decoder::Decoder::new(std::io::Cursor::new(b))
+                .decode()
+                .unwrap()
+        };
+        assert_eq!(decode(trial), decode(base));
+    }
+}

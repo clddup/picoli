@@ -1,130 +1,55 @@
-# WASM compression regression harness
+# 站点脚本与部署
 
-`wasm-bench.mjs` runs the actual `web/pkg` web-target WASM in Node without external dependencies. It extends the small synthetic-image approach in `web/tests/wasm-smoke.mjs`; it does not replace that smoke test or test the browser UI, worker pool, or batch scheduler.
+所有命令从 `site` 分支根目录执行。首次安装和启动见 [站点 README](../README.md)。Rust 回归基准与 `ratio_probe` 属于 [main 的测试工具](https://github.com/clddup/picoli/tree/main/scripts)，不在本分支运行。
 
-## Run and record
+## 准备核心包
 
-Use Node 24 or newer. Build `web/pkg` with the commands in the root [README](../README.md#webassembly) if the binary and bindings are missing, then run these commands from the repository root.
+`npm run prepare:core` 执行 [prepare-core.mjs](prepare-core.mjs)。`npm run dev` 和 `npm run build` 自动先执行这一步；`npm run check` 不会替你构建或下载 WASM。
 
-```sh
-node --test scripts/wasm-bench.test.mjs
-node scripts/wasm-bench.mjs smoke
+1. 读取 [core-ref.json](../core-ref.json)，依次从 `CORE_PACKAGE_DIR`、脚本位置参数、默认相邻目录 `../picoli/target/wasm-pkg` 选择包目录。
+2. 核对 `coreSha`、`build.recipe`、必需文件、路径与文件 SHA-256。CI 拒绝核心或构建脚本工作区不干净的包。只能使用可信来源，哈希匹配本身不保证来源可信。
+3. 重新创建 `lib/pkg/`，写入绑定、类型和 WASM；将许可、锁文件与版本清单复制到 `public/`。随后生成 `public/version.json`，记录站点提交、核心提交、工作区状态、WASM 哈希与构建时间。
 
-# Record the CURRENT working WASM. Choose a new filename for each baseline.
-node scripts/wasm-bench.mjs record --baseline /tmp/picoli-baseline-3be3759.json
+`lib/pkg/`、生成的版本清单和 `dist/` 不提交。不要将手写代码放在 `lib/pkg/`，也不要靠修改清单或单独复制二进制来消除版本错误。
 
-# After rebuilding a candidate, compare against that explicit baseline file.
-node scripts/wasm-bench.mjs compare \
-  --baseline /tmp/picoli-baseline-3be3759.json \
-  --output /tmp/picoli-candidate.json
-```
+| 环境变量 | 作用 |
+| --- | --- |
+| `CORE_PACKAGE_DIR` | 已解压的核心包根目录。建议用绝对路径，并让开发和构建命令使用同一值。 |
+| `SITE_BASE` | Vite 部署路径。开发默认 `/`，构建与预览默认 `/picoli/`。使用前后均带斜杠的路径。 |
+| `GITHUB_SHA` | CI 的站点提交标识，本地默认从当前 Git 检出读取。不是核心版本。 |
 
-A baseline filename is just a label: it does not select or rebuild a Git revision. The initial reference is the current `3be3759` checkout and its working WASM, **not reconstructed measurements for an older version**. No historical performance numbers or full generated benchmark reports ship with the harness; the small committed size-only fixture below is the deliberate exception for automated regression checks.
-
-Each report records the checkout revision and dirty status, WASM and JS-binding SHA-256 hashes, binary size and modification time, Cargo lockfile hash, installed tool versions, and relevant environment variables. The ignored `web/pkg` package has no embedded build-commit provenance, so the checkout revision does **not** certify which source produced an existing binary. For a source-verified baseline, build it yourself from the intended clean source revision using the documented build commands, then record it and retain the build log alongside the report. Installed tool versions and current flags describe the measuring environment, not verified past build inputs.
-
-`record` requires `--baseline` and writes only that new file. `compare` requires an existing explicit baseline and optionally writes a new `--output` report. `smoke` uses the same corpus and checks with fewer repeats; it accepts an optional `--output` but no baseline. Every report write uses exclusive creation, so these commands never overwrite an existing baseline or candidate report.
-
-Keep reports in `/tmp` or the already ignored `output/` directory; create `output/` yourself if you use it. Do not commit generated reports or private images. The harness reads only its fixed synthetic fixtures and never scans `samples/` or accepts private sample paths.
-
-## Fixed corpus and checks
-
-All five inputs are 96 × 64 pixels. The four generated RGBA PNGs contain seeded photo-like spatial color variation and noise, a smooth gradient, sharp lines, and flat regions with alpha values 0/64/128/255. PNG construction uses filter 0 and level-0 zlib, as in the existing smoke test, so these deliberately unoptimized inputs exercise compression rather than represent typical camera or already-optimized images.
-
-The repository has no tracked JPEG image fixture. `fixtures/photo-noise.jpg` freezes a public synthetic JPEG made from the seeded photo-noise PNG through the working WASM's `baseline_encode(input, 'jpeg', 92)` at checkout `3be3759`. Its SHA-256 is `cc3b8cd809b960c41aa803f83c849ec7ef830223d8e9586aad0e72320ee5473d`. The harness reads these frozen JPEG bytes; it does not regenerate them with the candidate encoder. The unit tests pin every input's hash.
-
-Every image runs at strengths 0, 50, and 100. Each of the 15 cases checks the following invariants:
-
-- The PNG signature or JPEG SOI/EOI remains valid, and WASM header inspection reports the original format and dimensions.
-- Strength 0 returns the exact input bytes, and no output exceeds its input size.
-- Warmup and measured calls return deterministic bytes within the run.
-- The output decodes to the original dimensions. Alpha values and fully transparent pixels' hidden RGB remain byte-exact.
-- Decoded RGB RMSE stays at or below 64 on an 8-bit scale. This broad sanity ceiling catches gross corruption, not subtle visual regressions.
-
-The PNG source reference pixels come directly from Node's inflate/unfilter of the synthetic input. JPEG reference pixels and all output pixels use `baseline_encode(..., 'png', 0)` as a decode/lossless-reencode bridge, followed by Node inflate/unfilter of its RGB, RGBA, grayscale, or indexed PNG. Output decoding shares the engine's decoder, so these checks are **not independent codec conformance tests**. Reports include RGB RMSE and maximum channel error; comparisons print RMSE deltas for manual review. An RGB RMSE delta alone does not fail a comparison, and neither the sanity ceiling nor these synthetic inputs prove perceptual equivalence.
-
-## Default smoke size gate
-
-`smoke` automatically checks all 15 cases against the committed `fixtures/wasm-size-baseline.json`; no manual baseline path or report generation is necessary. This compact fixture contains only input hashes, input/output byte counts, strengths, formats, dimensions, the measured WASM hash, and the explicit unverified compiled-source provenance. It records the existing working WASM at checkout `3be3759`, not an inferred historical build, and contains no timing data.
-
-Each case allows growth of `max(baseline_bytes * 0.02, 64)` bytes. A larger increase exits with status 1 and identifies the failing case, so an automated job can run `node scripts/wasm-bench.mjs smoke` to block obvious size regressions without flaky timing gates. The output-must-not-exceed-input constraint remains independent and absolute, even when a baseline allowance would otherwise permit growth. The check also rejects changed input hashes, formats, dimensions, strengths, or missing cases rather than silently using an incompatible corpus.
-
-Treat changes to the committed fixture as reviewed baseline changes: measure the intended working WASM, verify the fixed corpus, and update the size entries and provenance explicitly. The harness never rewrites this fixture automatically. No CI workflow changes are part of this harness.
-
-## Compare thresholds
-
-Manual `compare` uses the same default size rule: a case fails when its output grows by **more than both 2% and 64 bytes** relative to its explicit recorded report. Equivalently, the allowance is `max(baseline_bytes * 0.02, 64)`. These defaults avoid treating tiny absolute changes as failures; they do not tolerate an output larger than its original input.
-
-Set explicit allowances when you need a stricter check. Zero allowances fail on any byte increase.
+## 测试和静态入口
 
 ```sh
-node scripts/wasm-bench.mjs compare \
-  --baseline /tmp/picoli-baseline-3be3759.json \
-  --max-size-percent 0 --max-size-bytes 0
+npm run check
+SITE_BASE=/picoli/ npm run build
+node lib/tests/wasm-smoke.mjs
+node lib/tests/docx-smoke.mjs
+node lib/tests/format-policy-smoke.mjs
 ```
 
-Timings remain advisory by default, regardless of how much they change. You can explicitly gate per-case median increases on a controlled machine, but this tiny corpus includes submillisecond strength-0 calls and is not a good timing gate for shared machines.
+`check` 检查类型、代码、格式和 Node 单元测试。后三条使用准备好的真实 WASM，分别检查图片压缩、DOCX 处理和格式转换。它们不能代替真实浏览器与 Office 排版检查。
 
-```sh
-node scripts/wasm-bench.mjs compare \
-  --baseline /tmp/picoli-baseline-3be3759.json \
-  --runs 10 --warmups 2 --max-time-percent 30
-```
+新增页面时，在 [页面目录](../src/page-catalog.ts) 登记固定路径和视图名，在 [views](../src/views) 添加对应的 `*Page.vue`。[路由](../src/router.ts) 负责运行时加载；[静态入口脚本](static-routes.mjs) 在构建时生成目录入口、`404.html` 和 `.nojekyll`。构建后直接访问和刷新 `/picoli/image/`、`/picoli/word/`，确认 JS 和 WASM 未返回 404 或 HTML。
 
-Record the baseline with matching `--runs` and `--warmups` for that experiment. Runs and warmups each accept integers from 1 to 100; ordinary record/compare runs use five measured repeats after one untimed warmup per case, while smoke uses two measured repeats. `--help` lists all options.
+建议发布前试一张透明 PNG、一张不透明 PNG、一张 JPEG 和一份含多张图片的 DOCX。检查默认与可选格式策略、取消后重新压缩、文件扩展名、压缩前后字节和 Word 引用。不要提交包含用户内容的样本或报告。
 
-Comparisons reject mismatched harness/fixture fingerprints, strengths, input hashes, decoded-reference hashes, dimensions, or formats instead of comparing unlike workloads. After intentionally changing the harness or corpus, record a new baseline. Exit status 0 means all mandatory checks and enabled thresholds pass; status 1 means an invariant, comparison compatibility check, size threshold, explicitly enabled timing threshold, or execution fails.
+## 发布与回退
 
-## Measurement boundaries
+[site.yml](../.github/workflows/site.yml) 在面向 `site` 的 PR 上运行前端检查。发布需推送到 `site`，或在该分支手动触发工作流；PR 检查通过不表示已经上线。
 
-The harness times only the synchronous `compress_experimental` call, including its JS/WASM transfers. Fixture generation, module initialization, hashing, validation, and decoded quality checks stay outside each timed interval. Reports retain every warm measured sample plus min/median/max; initialization time appears separately. Image/strength cases run serially in a fixed order on one shared WASM instance with automatic per-image memory planning.
+1. **确定版本。** 选取已进入 `main` 且检查通过的完整 40 位提交 SHA。仅改前端时保留现有版本。核心升级时在 `core-ref.json` 更新 `coreSha`，保留 `recipe: "v1"`。
+2. **验证改动。** 用匹配的包运行上面的检查和构建，审查 `git diff -- core-ref.json`。不要提交本地包、依赖或静态产物。
+3. **发布。** 流程调用 [main 的 WASM 打包工作流](https://github.com/clddup/picoli/blob/main/.github/workflows/wasm-package.yml)，确认核心提交可从 `main` 到达，复用通过校验的可信包或重新构建。构建和真实引擎测试通过后，部署前再次核对 `site` 分支头，避免旧构建覆盖新版本。
+4. **核验。** 在 [Actions](https://github.com/clddup/picoli/actions) 确认 `deploy` 成功。对照 [version.json](https://clddup.github.io/picoli/version.json) 的 `siteSha`、`coreSha`、`wasmSha256` 与 [core-version.json](https://clddup.github.io/picoli/core-version.json)。网页页脚的短提交号属于站点，不是引擎。
+5. **回退。** 若仅引擎有问题，把 `core-ref.json` 恢复到已验证版本并重新发布；若是前端改动问题，回退相应站点提交。都应保留 Git 历史并重新检查线上版本。
 
-Node/V8, CPU model and count, OS, architecture, total machine memory, and repetition settings make the environment visible. The comparison warns if these environment or repetition settings differ, but it still applies an explicitly requested timing threshold. CPU power state, background load, JIT, garbage collection, thermal changes, and case order can affect timings even after warming.
+## 排查常见问题
 
-The reported final linear-memory size is not peak RSS, available memory, or a memory-safety benchmark. These small fixtures do not measure production throughput, large-image memory behavior, browser responsiveness, or concurrent worker scheduling. Use representative separately managed public corpora and real-browser measurements for those questions.
-
-## Diagnose search and finishing losses locally
-
-The native `ratio_probe` example reads only the image paths you supply and writes JSON lines to stdout. Production mode times the complete core call, then independently decodes and scores its output outside the timer. It checks the requested quality limits, format, dimensions, transparency, zero-strength passthrough, and output size.
-
-```sh
-cargo run --locked --release -p picoli-cli --example ratio_probe -- \
-  production 50 /path/to/image.png
-
-cargo run --locked --release -p picoli-cli --example ratio_probe -- \
-  profiles 50 /path/to/image.png
-
-# Decode and score an actual output file, including a result produced by WASM.
-cargo run --locked --release -p picoli-cli --example ratio_probe -- \
-  verify 50 /path/to/image.png /path/to/compressed.png
-```
-
-The PNG-only `profiles` mode finishes every existing palette/lossless/predictive job separately, instead of rejecting a job based on its intermediate size relative to the input. It uses the current fast finishers and each job's current mapping policy. It is an expanded-candidate diagnostic, not an exhaustive oracle, the old compressor, or a fair timing comparison with production: it repeats histogram construction and finishing work.
-
-Production PNG finishing is shared by the CLI and WASM core and retains the existing single-winner stage order: palette reorder, the existing small-image rate pass, then adaptive libdeflate packing. It does not add a second palette/coherence search or retry a losing candidate after finishing. Those experiments reduced size but significantly increased runtime and are not enabled. Retained mapping optimizations must match the existing indices and scores, including tie-breaking and early rejection, rather than weaken quality checks. Validate both actual decoded outputs and controlled before/after runtime; a smaller file does not justify a noticeable slowdown.
-
-Opt-in ignored tests inspect the complete palette/coherence grid, predictive steps, or exact-pixel DEFLATE level tradeoffs. They require local paths and do not run in ordinary CI. The palette-grid test verifies actual decoded quality and transparency; timings include diagnostic verification overhead and must not be presented as production timings.
-
-```sh
-PICOLI_RATIO_INPUT=/path/to/image.png PICOLI_RATIO_STRENGTH=50 \
-  PICOLI_RATIO_COLORS=256,128 \
-  cargo test --locked --release -p picoli-core \
-  quality::ratio_tests::inspect_palette_grid -- --ignored --nocapture
-
-# Probe finer gaps without re-running every coarse point or mapping mode.
-PICOLI_RATIO_INPUT=/path/to/image.png PICOLI_RATIO_STRENGTH=95 \
-  PICOLI_RATIO_COLORS=12 PICOLI_RATIO_MAPPING=approx \
-  PICOLI_RATIO_COHERENCES=4608,5120,6144,7168 \
-  cargo test --locked --release -p picoli-core \
-  quality::ratio_tests::inspect_palette_grid -- --ignored --nocapture
-
-PICOLI_RATIO_INPUT=/path/to/image.png PICOLI_RATIO_STRENGTH=50 \
-  cargo test --locked --release -p picoli-core \
-  quality::ratio_tests::inspect_predictive_steps -- --ignored --nocapture
-
-PICOLI_RATIO_INPUT=/path/to/image.png PICOLI_RATIO_STRENGTH=50 \
-  cargo test --locked --release -p picoli-core \
-  quality::ratio_tests::compare_packing_levels -- --ignored --nocapture
-```
-
-Keep representative inputs, private filenames, and generated reports outside tracked source (for example, in ignored `samples/` and `output/`). Preserve the baseline binary and input hashes before making codec changes. Run before/after timing measurements serially on the same machine, without overlapping builds or other benchmarks; overlapping diagnostic jobs are useful for byte comparisons, not trustworthy speed comparisons.
+| 现象 | 处理 |
+| --- | --- |
+| 找不到 `core-version.json` | 确认 `CORE_PACKAGE_DIR` 指向解压后的包根，而不是其上级或单个 WASM 文件。 |
+| 提示版本不匹配 | 对照包清单和本地 `core-ref.json`，不要默认相邻 `main` 的最新提交就是目标版本。 |
+| 提示哈希不匹配 | 重新下载或构建完整包，排除来自不同版本的 JS 与 WASM 混用。 |
+| 本地可用，发布后路径错误 | 核对构建时的 `SITE_BASE`、部署目录和静态入口。服务器应以 `application/wasm` 提供 WASM。 |
+| 页面显示旧版本 | 核对 `deploy` 状态与线上清单，刷新页面，在浏览器网络面板检查实际加载的带哈希资源。 |

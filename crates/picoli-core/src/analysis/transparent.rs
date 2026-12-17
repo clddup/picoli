@@ -35,16 +35,7 @@ impl<'a> TransparentScorer<'a> {
             analysis.dimensions.1 as usize,
         );
         let tile_width = w.div_ceil(16);
-        let final_weight = if limits.is_some() {
-            analysis
-                .weights
-                .iter()
-                .map(|&w| u64::from(w))
-                .sum::<u64>()
-                .max(1)
-        } else {
-            1
-        };
+        let final_weight = analysis.final_weight();
         Self {
             analysis,
             alpha,

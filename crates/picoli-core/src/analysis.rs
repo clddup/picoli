@@ -24,6 +24,7 @@ pub(crate) fn distance(a: [i32; 3], b: [i32; 3]) -> u64 {
 #[derive(Debug)]
 pub struct Analysis {
     pub(crate) weights: Vec<u8>,
+    weight_sum: std::sync::OnceLock<u64>,
     pub(crate) colors: ColorBuffer,
     pub(crate) frequency_energy: [u64; 64],
     pub(crate) dimensions: (u32, u32),
@@ -41,6 +42,17 @@ pub struct Score {
 }
 
 impl Analysis {
+    // All probes share the same denominator, after any alpha adjustments.
+    fn final_weight(&self) -> u64 {
+        *self.weight_sum.get_or_init(|| {
+            self.weights
+                .iter()
+                .map(|&w| u64::from(w))
+                .sum::<u64>()
+                .max(1)
+        })
+    }
+
     pub fn new(image: &RgbImage) -> Result<Self, Error> {
         Self::with_budget(image, resources::DEFAULT_MEMORY_BYTES)
     }
@@ -55,6 +67,7 @@ impl Analysis {
         let frequency_energy = spectrum(&colors, &weights, w, h);
         Ok(Self {
             weights,
+            weight_sum: Default::default(),
             colors,
             frequency_energy,
             dimensions: image.dimensions(),
@@ -173,15 +186,7 @@ impl Analysis {
         let mut total_weight = 0u64;
         // Use the FINAL denominator for partial global bounds. A partial mean
         // can fall later and must never be used to reject a candidate.
-        let final_weight = if limits.is_some() {
-            self.weights
-                .iter()
-                .map(|&w| u64::from(w))
-                .sum::<u64>()
-                .max(1)
-        } else {
-            1
-        };
+        let final_weight = self.final_weight();
         // Only a single row of reconstructed colors is needed for vertical edges.
         let mut previous_row = vec![[0i32; 3]; w];
         for y in 0..h {

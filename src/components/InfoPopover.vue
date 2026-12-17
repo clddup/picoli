@@ -1,113 +1,93 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, useId } from 'vue';
+import { ref } from 'vue';
+import {
+  TooltipArrow,
+  TooltipContent,
+  TooltipPortal,
+  TooltipProvider,
+  TooltipRoot,
+  TooltipTrigger,
+} from 'reka-ui';
+
 defineProps<{ label: string }>();
-const id = useId();
-const root = ref<HTMLDivElement>();
-const hovered = ref(false);
-const focused = ref(false);
-const pinned = ref(false);
-const dismissed = ref(false);
-const open = computed(() => !dismissed.value && (hovered.value || focused.value || pinned.value));
-function dismiss() {
-  pinned.value = false;
-  dismissed.value = true;
+const open = ref(false);
+
+function toggleOnTouch(event: PointerEvent) {
+  if (event.pointerType === 'touch') open.value = !open.value;
 }
-function toggle() {
-  if (pinned.value) dismiss();
-  else {
-    pinned.value = true;
-    dismissed.value = false;
-  }
-}
-function enter(event: PointerEvent) {
-  if (event.pointerType !== 'mouse') return;
-  hovered.value = true;
-  dismissed.value = false;
-}
-function focusout(event: FocusEvent) {
-  if (!root.value?.contains(event.relatedTarget as Node | null)) focused.value = false;
-}
-function outside(event: PointerEvent) {
-  if (event.target instanceof Node && !root.value?.contains(event.target)) dismiss();
-}
-function escape(event: KeyboardEvent) {
-  if (event.key === 'Escape' && open.value) {
-    dismiss();
-    event.stopPropagation();
-  }
-}
-onMounted(() => {
-  document.addEventListener('pointerdown', outside);
-  document.addEventListener('keydown', escape);
-});
-onBeforeUnmount(() => {
-  document.removeEventListener('pointerdown', outside);
-  document.removeEventListener('keydown', escape);
-});
 </script>
 
 <template>
-  <div ref="root" class="info-popover" @pointerleave="hovered = false" @focusout="focusout">
-    <div class="info-heading">
-      <slot name="label" />
-      <button
-        class="info-trigger"
-        type="button"
-        :aria-label="label"
-        :aria-controls="id"
-        :aria-describedby="open ? id : undefined"
-        :aria-expanded="open"
-        @pointerenter="enter"
-        @focus="
-          focused = true;
-          dismissed = false;
-        "
-        @click="toggle"
-      >
-        <span aria-hidden="true">?</span>
-      </button>
-    </div>
-    <div :id="id" class="info-popup" role="tooltip" :hidden="!open">
-      <slot />
-    </div>
+  <div :class="$style.heading">
+    <slot name="label" />
+    <TooltipProvider :delay-duration="160" ignore-non-keyboard-focus disable-closing-trigger>
+      <TooltipRoot v-model:open="open">
+        <TooltipTrigger :class="$style.trigger" :aria-label="label" @pointerup="toggleOnTouch">
+          <span aria-hidden="true">?</span>
+        </TooltipTrigger>
+        <TooltipPortal>
+          <TooltipContent :class="$style.popup" side="top" :side-offset="4" :collision-padding="16">
+            <slot />
+            <TooltipArrow :class="$style.arrow" :width="12" :height="6" />
+          </TooltipContent>
+        </TooltipPortal>
+      </TooltipRoot>
+    </TooltipProvider>
   </div>
 </template>
 
-<style scoped lang="scss">
-.info-heading {
+<style module lang="scss">
+.heading {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 1px;
   min-height: 28px;
   font-size: 12px;
 }
-.info-trigger {
+.trigger {
   display: grid;
   place-items: center;
   flex-shrink: 0;
   width: 28px;
   height: 28px;
-  padding: 4px;
-  border: 1px solid #3c5271;
+  padding: 0;
   border-radius: 50%;
-  color: #a5d9ee;
-  background: #17283e;
-  font: 12px var(--mono);
-  &:hover,
-  &[aria-expanded='true'] {
+  background: transparent;
+  span {
+    display: grid;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    border: 1px solid #526783;
+    border-radius: 50%;
+    color: #a4bad4;
+    font: 10px/1 var(--mono);
+  }
+  &:hover span,
+  &:not([data-state='closed']) span {
+    background: #17283e;
     border-color: #72bddc;
     color: #ddf2ff;
   }
 }
-.info-popup {
-  margin-top: 10px;
+.popup {
+  z-index: 2;
+  width: min(340px, calc(100vw - 32px));
   padding: 12px 14px;
   border: 1px solid #3c587a;
   border-radius: ui.$radius;
   color: #b9cce6;
   background: #12243a;
-  box-shadow: 0 6px 20px #0002;
-  font-size: 11px;
-  line-height: 1.9;
+  box-shadow: 0 8px 24px #0005;
+  font-size: 12px;
+  line-height: 1.65;
+  p + p {
+    margin-top: 6px;
+  }
+}
+.arrow {
+  fill: #12243a;
+  stroke: #3c587a;
+  stroke-width: 1;
 }
 </style>

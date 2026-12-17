@@ -68,7 +68,7 @@ export function useCompressionQueue(kind: ToolKind) {
   const ingesting = ref(0);
   const packaging = ref(false);
   const revision = ref(0);
-  const message = ref('');
+  const message = ref<{ id: number; text: string }>();
   const selected = computed(() => items.value.find((item) => item.id === selectedId.value));
   let runToken = 0;
   let ingestionToken = 0;
@@ -77,7 +77,7 @@ export function useCompressionQueue(kind: ToolKind) {
   let currentAbort: AbortController | undefined;
   const inspections = new Set<AbortController>();
   let frame: number | undefined;
-  let toastTimer: ReturnType<typeof setTimeout> | undefined;
+  let messageId = 0;
 
   // Coalesce high-frequency worker progress without proxying files or archives.
   function invalidate() {
@@ -90,11 +90,7 @@ export function useCompressionQueue(kind: ToolKind) {
   }
   function toast(text: string) {
     if (disposed) return;
-    clearTimeout(toastTimer);
-    message.value = text;
-    toastTimer = setTimeout(() => {
-      message.value = '';
-    }, 5500);
+    message.value = { id: ++messageId, text };
   }
   function release(item: QueueItem) {
     item.removed = true;
@@ -402,7 +398,6 @@ export function useCompressionQueue(kind: ToolKind) {
     disposed = true;
     clear();
     if (frame !== undefined) cancelAnimationFrame(frame);
-    clearTimeout(toastTimer);
     window.removeEventListener('pagehide', abort);
     delete document.body.dataset.processing;
   });

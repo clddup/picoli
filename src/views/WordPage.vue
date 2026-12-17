@@ -2,6 +2,7 @@
 import ToolHero from '../components/ToolHero.vue';
 import QueuePanel from '../components/QueuePanel.vue';
 import WordDetail from '../components/WordDetail.vue';
+import StatusToast from '../components/StatusToast.vue';
 import ToolNotes from '../components/ToolNotes.vue';
 import { useCompressionQueue } from '../composables/useCompressionQueue';
 const {
@@ -57,7 +58,5 @@ const {
     <WordDetail :item="selected" :revision="revision" @download="download" />
   </div>
   <ToolNotes kind="word" />
-  <div id="toast" class="toast" role="status" aria-live="polite" :hidden="!message">
-    {{ message }}
-  </div>
+  <StatusToast v-model="message" />
 </template>

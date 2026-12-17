@@ -279,6 +279,23 @@ test('all Word documents use the initial enhanced setting even when state change
   assert.ok(queue.items.value.every((item) => item.usedEnhanced));
 });
 
+test('repeated ZIP failures issue distinct toasts even when the text is unchanged', async () => {
+  const queue = mount('image');
+  await queue.addFiles([image()]);
+  await queue.start();
+  io.createZip = async () => {
+    throw new Error('ZIP 处理失败');
+  };
+  await queue.downloadAll();
+  const first = queue.message.value;
+  await queue.downloadAll();
+  const second = queue.message.value;
+  assert.equal(first.text, 'ZIP 处理失败');
+  assert.equal(second.text, first.text);
+  assert.notEqual(second.id, first.id);
+  assert.equal(queue.packaging.value, false);
+});
+
 test('clear aborts a run and late converted results cannot repopulate the queue', async () => {
   const queue = mount('image');
   await queue.addFiles([image()]);

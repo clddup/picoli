@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import { ProgressIndicator, ProgressRoot } from 'reka-ui';
 import { formatBytes, formatDuration, savingsPercent } from '@engine/files.js';
 import { documentPhase, type QueueItem } from '../product-types';
 const props = defineProps<{ item?: QueueItem; revision: number }>();
 const emit = defineEmits<{ download: [item: QueueItem] }>();
 const item = computed(() => (props.item ? { ...props.item, revision: props.revision } : undefined));
 const stats = computed(() => item.value?.stats ?? item.value?.progress);
+const total = computed(() => Math.max(1, item.value?.imageCount ?? 0));
+const processed = computed(() => stats.value?.processed ?? 0);
 const label = computed(() =>
   item.value?.status === 'running'
     ? documentPhase(item.value.progress)
@@ -71,15 +74,17 @@ const result = computed(() => {
       <div class="document-progress">
         <div class="document-progress-label">
           <span id="progress-label">{{ label }}</span><span id="progress-count"
-            >{{ stats?.processed ?? 0 }} / {{ item.imageCount ?? 0 }}</span
+            >{{ processed }} / {{ item.imageCount ?? 0 }}</span
           >
         </div>
-        <progress
+        <ProgressRoot
           id="document-progress"
-          :max="Math.max(1, item.imageCount ?? 0)"
-          :value="stats?.processed ?? 0"
-          aria-label="文档内图片处理进度"
-        ></progress>
+          :max="total"
+          :model-value="processed"
+          :get-value-label="() => '文档内图片处理进度'"
+        >
+          <ProgressIndicator :style="{ width: (processed / total) * 100 + '%' }" />
+        </ProgressRoot>
         <p id="current-image">{{ item.status === 'running' ? item.progress?.currentName : '' }}</p>
       </div>
       <p
@@ -221,26 +226,16 @@ const result = computed(() => {
 .document-progress-label span:last-child {
   font-family: var(--mono);
 }
-.document-progress progress {
-  appearance: none;
-  display: block;
-  width: 100%;
+#document-progress {
   height: 5px;
   margin-top: 13px;
-  border: 0;
   border-radius: 4px;
   overflow: hidden;
   background: #25334b;
-  accent-color: #6ce2ff;
-}
-.document-progress progress::-webkit-progress-bar {
-  background: #25334b;
-}
-.document-progress progress::-webkit-progress-value {
-  background: #6ce2ff;
-}
-.document-progress progress::-moz-progress-bar {
-  background: #6ce2ff;
+  > :deep(div) {
+    height: 100%;
+    background: #6ce2ff;
+  }
 }
 #current-image {
   min-height: 17px;

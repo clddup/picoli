@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PercentSlider from './PercentSlider.vue';
 const strength = defineModel<number>({ required: true });
 defineProps<{ disabled: boolean; document?: boolean }>();
 </script>
@@ -6,20 +7,15 @@ defineProps<{ disabled: boolean; document?: boolean }>();
 <template>
   <div class="settings">
     <div class="setting-label">
-      <label for="strength"
-        >{{ document ? '图片压缩强度' : '压缩强度' }} <span>STRENGTH</span></label
+      <span id="strength-label"
+        >{{ document ? '图片压缩强度' : '压缩强度' }} <span>STRENGTH</span></span
       ><output id="strength-value" for="strength">{{ strength }}</output>
     </div>
-    <input
+    <PercentSlider
       id="strength"
-      v-model.number="strength"
-      class="strength-range"
-      type="range"
-      min="0"
-      max="100"
-      step="1"
+      v-model="strength"
       :disabled="disabled"
-      :style="{ '--fill': `${strength}%` }"
+      aria-labelledby="strength-label"
       aria-describedby="strength-hint"
     />
     <div class="strength-labels">

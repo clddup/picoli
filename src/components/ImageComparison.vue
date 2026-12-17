@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { formatDuration, savingsPercent, readableError } from '@engine/files.js';
-import { createPreviewDialog } from '@engine/preview-dialog.js';
+import { DialogTrigger, RadioGroupItem, RadioGroupRoot, Toggle } from 'reka-ui';
+import PercentSlider from './PercentSlider.vue';
+import PreviewDialog from './PreviewDialog.vue';
 import type { QueueItem } from '../product-types';
 const props = defineProps<{ item?: QueueItem; revision: number }>();
 const emit = defineEmits<{
@@ -18,13 +20,6 @@ const zoomed = ref(false);
 const split = ref(50);
 const background = ref('checkerboard');
 const comparison = ref<HTMLDivElement>();
-const dialog = ref<HTMLDialogElement>();
-const content = ref<HTMLDivElement>();
-const home = ref<HTMLDivElement>();
-const body = ref<HTMLDivElement>();
-const trigger = ref<HTMLButtonElement>();
-const closeButton = ref<HTMLButtonElement>();
-let previewDialog: { open: () => void; close: () => void } | undefined;
 let dragging = false;
 const backgrounds = [
   { value: 'checkerboard', swatch: 'checker', label: '棋盘格背景' },
@@ -75,34 +70,6 @@ watch(
     dragging = false;
   },
 );
-watch(
-  visible,
-  (value) => {
-    if (!value) previewDialog?.close();
-  },
-  { flush: 'post' },
-);
-onMounted(() => {
-  // Move the existing comparison into a native dialog: no cloned images, new
-  // object URLs, duplicate decodes, or re-compression when expanding the view.
-  previewDialog = createPreviewDialog({
-    dialog: dialog.value!,
-    content: content.value!,
-    home: home.value!,
-    body: body.value!,
-    trigger: trigger.value!,
-    closeButton: closeButton.value!,
-    root: document.documentElement,
-    fallbackFocus: document.getElementById('drop-zone'),
-    onOpen: () => {
-      zoomed.value = false;
-    },
-  });
-});
-onBeforeUnmount(() => {
-  previewDialog?.close();
-  document.documentElement.classList.remove('preview-modal-open');
-});
 </script>
 
 <template>
@@ -147,35 +114,30 @@ onBeforeUnmount(() => {
         }}
       </p>
     </div>
-    <div id="preview-home" ref="home">
-      <div id="preview-content" ref="content" :hidden="!visible">
+    <PreviewDialog :available="visible" @expand="zoomed = false">
+      <div id="preview-content" :hidden="!visible">
         <div class="preview-toolbar">
           <span id="preview-name" :title="item?.file.name">{{ item?.file.name }}</span>
           <div class="preview-toolbar-actions">
-            <button
+            <Toggle
               id="zoom"
+              v-model="zoomed"
               class="small-button"
               type="button"
               :disabled="!item?.dimensions"
               :title="zoomed ? '适应窗口查看整图' : '按原尺寸 100% 查看细节'"
-              @click="zoomed = !zoomed"
             >
               {{ zoomed ? '适应窗口' : '100% 原尺寸' }}
-            </button>
-            <button
+            </Toggle>
+            <DialogTrigger
               id="expand-preview"
-              ref="trigger"
               class="small-button expand-preview"
-              type="button"
               :disabled="!visible"
-              aria-haspopup="dialog"
-              aria-controls="preview-dialog"
-              aria-expanded="false"
             >
               <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
                 <path d="M7 3H3v4m10-4h4v4M3 13v4h4m10-4v4h-4"></path></svg
               >放大对比
-            </button>
+            </DialogTrigger>
           </div>
         </div>
         <div id="preview-scroller" class="preview-scroller" :class="background">
@@ -217,30 +179,25 @@ onBeforeUnmount(() => {
         </div>
         <div id="compare-controls" class="compare-controls" :hidden="!item?.blob">
           <div class="compare-labels"><span>压缩后</span><span>原图</span></div>
-          <input
-            id="compare"
-            v-model.number="split"
-            type="range"
-            min="0"
-            max="100"
-            :style="{ '--fill': `${split}%` }"
-            aria-label="调整原图与压缩结果的分界位置"
-          />
+          <PercentSlider id="compare" v-model="split" aria-label="调整原图与压缩结果的分界位置" />
         </div>
         <div class="preview-options">
-          <div class="background-picker" role="group" aria-label="透明图片预览背景">
-            <button
+          <RadioGroupRoot
+            v-model="background"
+            orientation="horizontal"
+            class="background-picker"
+            aria-label="透明图片预览背景"
+          >
+            <RadioGroupItem
               v-for="option in backgrounds"
               :key="option.value"
               class="background-swatch"
               :class="`swatch-${option.swatch}`"
-              type="button"
+              :value="option.value"
               :data-background="option.value"
               :aria-label="option.label"
-              :aria-pressed="background === option.value"
-              @click="background = option.value"
-            ></button>
-          </div>
+            />
+          </RadioGroupRoot>
           <span id="preview-dimensions">{{
             item?.dimensions
               ? `${item.dimensions.width} × ${item.dimensions.height} px`
@@ -268,37 +225,9 @@ onBeforeUnmount(() => {
           }}</span>
         </div>
       </div>
-    </div>
+    </PreviewDialog>
     <div class="preview-footnote">
       <span aria-hidden="true">⌗</span> 默认保持原格式；尺寸不变，透明 PNG 保留 Alpha。
     </div>
   </aside>
-  <dialog
-    id="preview-dialog"
-    ref="dialog"
-    class="preview-dialog"
-    aria-labelledby="preview-dialog-title"
-    aria-describedby="preview-dialog-hint"
-  >
-    <div class="preview-dialog-heading">
-      <div>
-        <span class="dialog-eyebrow">DETAIL VIEW</span>
-        <h2 id="preview-dialog-title">放大对比</h2>
-        <p id="preview-dialog-hint">拖动分界线对比 · 切换原尺寸查看细节</p>
-      </div>
-      <button
-        id="close-preview"
-        ref="closeButton"
-        class="small-button close-preview"
-        type="button"
-        aria-label="关闭放大对比"
-        autofocus
-      >
-        <span class="close-shortcut" aria-hidden="true">Esc</span>关闭<span aria-hidden="true"
-          >×</span
-        >
-      </button>
-    </div>
-    <div id="preview-dialog-body" ref="body" class="preview-dialog-body"></div>
-  </dialog>
 </template>

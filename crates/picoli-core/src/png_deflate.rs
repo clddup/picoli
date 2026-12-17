@@ -1,4 +1,4 @@
-//! One optional exact-pixel PNG recompression attempt at a size-dependent libdeflate level.
+//! Exact-pixel PNG recompression at a size-dependent libdeflate level.
 //! Compression algorithms are provided by upstream C libdeflate via libdeflater.
 use crate::{
     Error, Reference,
@@ -139,6 +139,46 @@ pub(crate) fn candidate_with_level(
     repack(input, parsed, budget, level_num)
 }
 
+fn compress(filtered: &[u8], level_num: i32) -> Result<Option<Vec<u8>>, Error> {
+    let level = libdeflater::CompressionLvl::new(level_num)
+        .map_err(|e| Error::Encoding(format!("Invalid fixed deflate level: {e:?}")))?;
+    let Some(mut compressor) = libdeflater::Compressor::try_new(level) else {
+        return Ok(None);
+    };
+    let bound = compressor.zlib_compress_bound(filtered.len());
+    let mut compressed = Vec::new();
+    if compressed.try_reserve_exact(bound).is_err() {
+        return Ok(None);
+    }
+    compressed.resize(bound, 0);
+    let size = compressor
+        .zlib_compress(filtered, &mut compressed)
+        .map_err(|e| Error::Encoding(format!("Deflate compression failed: {e:?}")))?;
+    compressed.truncate(size);
+    Ok(Some(compressed))
+}
+
+type Stream = (Vec<u8>, Option<Vec<u8>>, i32);
+fn choose_stream(
+    filtered: &[u8],
+    level: i32,
+    reordered: Option<crate::png_rate::graph::Reordered>,
+) -> Result<Option<Stream>, Error> {
+    if let Some(graph) = reordered
+        && let Some(data) = compress(&graph.rows, graph.level)?
+    {
+        drop(graph.rows);
+        if graph.compare_original
+            && let Some(original) = compress(filtered, level)?
+            && original.len() <= data.len()
+        {
+            return Ok(Some((original, None, level)));
+        }
+        return Ok(Some((data, Some(graph.palette), graph.level)));
+    }
+    Ok(compress(filtered, level)?.map(|data| (data, None, level)))
+}
+
 fn repack(
     input: &[u8],
     parsed: Png<'_>,
@@ -162,13 +202,13 @@ fn repack(
         });
     // Index changes must never detach a transparency table from its palette.
     // The bounded graph and row scratch are released before final compression.
-    let palette = if level_num == 12
+    let reordered = if level_num == 12
         && let Some((width, height)) = parsed.indexed
         && !parsed.chunks.iter().any(|c| &c.0 == b"tRNS")
         && let Some((_, range)) = parsed.chunks.iter().find(|c| &c.0 == b"PLTE")
     {
         crate::png_rate::graph::adapt(
-            &mut filtered,
+            &filtered,
             width,
             height,
             &input[range.start + 8..range.end - 4],
@@ -176,23 +216,10 @@ fn repack(
     } else {
         None
     };
-    let level_num = palette.as_ref().map_or(level_num, |p| p.1);
-    let level = libdeflater::CompressionLvl::new(level_num)
-        .map_err(|e| Error::Encoding(format!("Invalid fixed deflate level: {e:?}")))?;
-    let Some(mut compressor) = libdeflater::Compressor::try_new(level) else {
+    let Some((compressed, palette, level_num)) = choose_stream(&filtered, level_num, reordered)?
+    else {
         return Ok(None);
     };
-    let bound = compressor.zlib_compress_bound(filtered.len());
-    let mut compressed = Vec::new();
-    if compressed.try_reserve_exact(bound).is_err() {
-        return Ok(None);
-    }
-    compressed.resize(bound, 0);
-    let size = compressor
-        .zlib_compress(&filtered, &mut compressed)
-        .map_err(|e| Error::Encoding(format!("Deflate compression failed: {e:?}")))?;
-    compressed.truncate(size);
-    drop(compressor);
     drop(filtered);
     // IDAT boundaries have no effect on DEFLATE history. Coalesce them even
     // when the input zlib stream beats recompression, saving 12 B per boundary.
@@ -227,7 +254,7 @@ fn repack(
             }
         } else if &kind == b"PLTE"
             && !reused_stream
-            && let Some((rgb, _)) = &palette
+            && let Some(rgb) = &palette
         {
             add_chunk(&mut data, b"PLTE", rgb);
         } else {

@@ -1,7 +1,8 @@
 //! Reorder opaque 8-bit palettes by neighbor co-occurrence, then choose
 //! a reversible filter per row. Leave the original stream untouched unless
 //! a fast compression probe shows enough benefit to justify the change.
-use super::{paeth, unfilter_scanlines};
+use super::unfilter_scanlines;
+use crate::png_encode::paeth;
 use libdeflater::{CompressionLvl, Compressor};
 
 fn buffer<T: Default + Clone>(len: usize) -> Option<Vec<T>> {
@@ -234,18 +235,22 @@ fn transform(raw: &mut [u8], w: usize, q: &[usize], trial: &mut [u8]) -> Option<
     Some(())
 }
 
-pub(crate) fn adapt(
-    filtered: &mut [u8],
-    w: usize,
-    h: usize,
-    plte: &[u8],
-) -> Option<(Vec<u8>, i32)> {
-    if !(128..=4096).contains(&w)
-        || !(128..=4096).contains(&h)
-        || !(128 * 1024..=512 * 1024).contains(&filtered.len())
-        || !(192..=768).contains(&plte.len())
-        || !plte.len().is_multiple_of(3)
-    {
+pub(crate) fn eligible(w: usize, h: usize, colors: usize) -> bool {
+    (128..=4096).contains(&w)
+        && (128..=4096).contains(&h)
+        && (128 * 1024..=512 * 1024).contains(&((w + 1) * h))
+        && (64..=256).contains(&colors)
+}
+
+pub(crate) struct Reordered {
+    pub palette: Vec<u8>,
+    pub rows: Vec<u8>,
+    pub level: i32,
+    pub compare_original: bool,
+}
+
+pub(crate) fn adapt(filtered: &[u8], w: usize, h: usize, plte: &[u8]) -> Option<Reordered> {
+    if !eligible(w, h, plte.len() / 3) || !plte.len().is_multiple_of(3) {
         return None;
     }
     let mut raw = unfilter_scanlines(filtered, w, h, 1).ok()?;
@@ -257,13 +262,7 @@ pub(crate) fn adapt(
     let mut tmp = buffer(z.zlib_compress_bound(filtered.len()))?;
     let before = z.zlib_compress(filtered, &mut tmp).ok()?;
     let size = z.zlib_compress(&trial, &mut tmp).ok()?;
-    // Smaller planes need a stronger signal; sparse streams keep level 11.
-    let required = if filtered.len() < 256 * 1024 {
-        if plte.len() == 768 { 960 } else { 970 }
-    } else {
-        985
-    };
-    if size * 1000 > before * required {
+    if size >= before {
         return None;
     }
     let mut palette = Vec::new();
@@ -271,16 +270,26 @@ pub(crate) fn adapt(
     for i in q {
         palette.extend_from_slice(&plte[i * 3..i * 3 + 3]);
     }
-    filtered.copy_from_slice(&trial);
-    Some((
+    let level = if size * 1000 <= before * 950
+        && filtered.len() >= 256 * 1024
+        && 3 * size >= filtered.len()
+    {
+        10
+    } else {
+        11
+    };
+    // Small model wins may reverse with a near-optimal DEFLATE parse.
+    let margin = if filtered.len() < 256 * 1024 {
+        960
+    } else {
+        985
+    };
+    Some(Reordered {
         palette,
-        if size * 1000 <= before * 950 && filtered.len() >= 256 * 1024 && 3 * size >= filtered.len()
-        {
-            10
-        } else {
-            11
-        },
-    ))
+        rows: trial,
+        level,
+        compare_original: size * 1000 > before * margin,
+    })
 }
 
 #[cfg(test)]
@@ -326,10 +335,10 @@ mod tests {
         for (i, v) in [(0, 5), (1, 64)] {
             filtered[i] = v;
             let original = filtered.clone();
-            assert!(adapt(&mut filtered, 512, 320, &[0; 192]).is_none());
+            assert!(adapt(&filtered, 512, 320, &[0; 192]).is_none());
             assert_eq!(filtered, original);
             filtered[i] = 0;
         }
-        assert!(adapt(&mut filtered, 512, 321, &[0; 192]).is_none());
+        assert!(adapt(&filtered, 512, 321, &[0; 192]).is_none());
     }
 }

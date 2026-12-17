@@ -64,7 +64,7 @@ pub fn refine_png_rate_candidates(
     crate::png_rate::refine(source, reference, analysis, candidates, strength)
 }
 
-/// One budget-admitted libdeflate level12 PNG recompression attempt. Preserve
+/// Budget-admitted libdeflate PNG recompression starting at level 12. Preserve
 /// the current selected pixels/Alpha exactly and accept only a smaller file.
 pub fn refine_png_deflate_candidates(
     source: &[u8],
@@ -102,7 +102,17 @@ pub fn finish_png_candidates(
     }
     refine_png_candidates(source, candidates, strength)?;
     let pixels = u64::from(reference.pixels.width()) * u64::from(reference.pixels.height());
-    if pixels <= 300_000 {
+    // Graph ordering discards all incoming filters. Avoid a full prefix
+    // search for opaque palettes that will be priced again by the graph.
+    let indexed = best(candidates.iter(), strength).is_some_and(|winner| {
+        let Parameters::Png { colors, .. } = winner.parameters else {
+            return false;
+        };
+        let (w, h) = reference.pixels.dimensions();
+        reference.alpha.is_none()
+            && crate::png_rate::graph::eligible(w as usize, h as usize, colors)
+    });
+    if pixels <= 300_000 && !indexed {
         refine_png_rate_candidates(source, reference, analysis, candidates, strength)?;
     }
     refine_png_deflate_fast(source, reference, analysis, candidates, strength)

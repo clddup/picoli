@@ -345,3 +345,25 @@ fn corrupt_tail_crc_and_unsupported_chunks_are_not_silently_rewritten() {
     apng.extend_from_slice(&input[33..]);
     assert!(candidate(&apng, 128 * 1024 * 1024).unwrap().is_none());
 }
+
+#[test]
+fn close_graph_trials_keep_the_palette_of_the_shorter_actual_stream() {
+    let flat = vec![0; 8192];
+    let noisy: Vec<_> = (0..8192).map(|i| (i * 37) as u8).collect();
+    for (original, trial, wins) in [
+        (&flat, &noisy, false),
+        (&noisy, &flat, true),
+        (&flat, &flat, false),
+    ] {
+        let graph = crate::png_rate::graph::Reordered {
+            palette: vec![1, 2, 3],
+            rows: trial.clone(),
+            level: 11,
+            compare_original: true,
+        };
+        let (data, palette, level) = choose_stream(original, 11, Some(graph)).unwrap().unwrap();
+        assert_eq!(palette.is_some(), wins);
+        let expected = if wins { trial } else { original };
+        assert_eq!(data, compress(expected, level).unwrap().unwrap());
+    }
+}

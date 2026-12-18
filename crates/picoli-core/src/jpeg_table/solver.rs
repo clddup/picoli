@@ -70,227 +70,255 @@ pub struct Solution {
     pub total: Total,
     pub exchanges: usize,
 }
-/// One natural-frequency pass. Every accepted exchange involves the current
-/// frequency, optionally one other frequency, and strictly reduces model rate
-/// while respecting all three unchanged model budgets. Curves never change.
+#[derive(Default, serde::Serialize)]
+pub(super) struct Info {
+    pub trials: usize,
+    pub rejected: usize,
+    pub accepted: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Change {
+    pub first: (usize, usize),
+    pub second: Option<(usize, usize)>,
+}
+type Key = (i64, i128, i128, i128, usize, usize, usize);
+struct Move {
+    key: Key,
+    change: Change,
+    total: Total,
+}
+
+struct Shortlist<const N: usize> {
+    moves: Vec<Move>,
+    initial_rate: i64,
+}
+
+impl<const N: usize> Shortlist<N> {
+    fn collect(
+        &mut self,
+        curves: &[Vec<Point>],
+        partners: &[Partners],
+        choices: &[usize],
+        total: Total,
+        f: usize,
+    ) {
+        self.moves.clear();
+        self.initial_rate = total.rate;
+        for (a, &point) in curves[f].iter().enumerate() {
+            if a == choices[f] {
+                continue;
+            }
+            let base = total.exchange(curves[f][choices[f]], point);
+            self.offer(base, (f, a), None);
+            for (g, index) in partners.iter().enumerate().skip(1) {
+                if f != g {
+                    index.visit(&curves[g], (g, choices[g]), (f, a), base, self);
+                }
+            }
+        }
+    }
+
+    fn competitive(&self, rate: i64) -> bool {
+        rate < self.initial_rate && (self.moves.len() < N || rate <= self.moves[N - 1].key.0)
+    }
+
+    fn offer(&mut self, total: Total, first: (usize, usize), second: Option<(usize, usize)>) {
+        if !total.feasible() || !self.competitive(total.rate) {
+            return;
+        }
+        let (g, b) = second.unwrap_or((usize::MAX, 0));
+        let key = (
+            total.rate,
+            total.pixel,
+            total.edge,
+            total.tile,
+            g,
+            first.1,
+            b,
+        );
+        let index = self.moves.partition_point(|m| m.key < key);
+        if index < N {
+            self.moves.insert(
+                index,
+                Move {
+                    key,
+                    change: Change { first, second },
+                    total,
+                },
+            );
+            self.moves.truncate(N);
+        }
+    }
+}
+
+// Each curve contains retain plus at most 255 JPEG quantizers. Search cheap
+// partners first, keeping original indices for the deterministic tie break.
+const GROUP: usize = 8;
+struct Partners {
+    order: Vec<usize>,
+    bounds: Vec<Point>,
+}
+
+impl Partners {
+    fn new(curve: &[Point]) -> Self {
+        let mut order: Vec<_> = (0..curve.len()).collect();
+        order.sort_unstable_by_key(|&i| curve[i].rate);
+        let bounds = order
+            .chunks(GROUP)
+            .map(|ids| {
+                let mut lower = curve[ids[0]];
+                for &i in &ids[1..] {
+                    lower.pixel = lower.pixel.min(curve[i].pixel);
+                    lower.edge = lower.edge.min(curve[i].edge);
+                    lower.tile = lower.tile.min(curve[i].tile);
+                }
+                lower
+            })
+            .collect();
+        Self { order, bounds }
+    }
+
+    fn visit<const N: usize>(
+        &self,
+        curve: &[Point],
+        current: (usize, usize),
+        first: (usize, usize),
+        base: Total,
+        list: &mut Shortlist<N>,
+    ) {
+        let (g, chosen) = current;
+        let old = curve[chosen];
+        for (&bound, ids) in self.bounds.iter().zip(self.order.chunks(GROUP)) {
+            let lower = base.exchange(old, bound);
+            if !list.competitive(lower.rate) {
+                break;
+            }
+            // The minima need not come from the same point. Failure on any
+            // axis proves the entire group cannot fit the remaining budget.
+            if !lower.feasible() {
+                continue;
+            }
+            for &b in ids {
+                if b == chosen {
+                    continue;
+                }
+                let total = base.exchange(old, curve[b]);
+                if !list.competitive(total.rate) {
+                    return;
+                }
+                list.offer(total, first, Some((g, b)));
+            }
+        }
+    }
+}
+
+pub(super) fn search<const N: usize>(
+    curves: &[Vec<Point>],
+    paired: bool,
+    mut guard: impl FnMut(&[usize], Change) -> bool,
+) -> (Solution, Info) {
+    let partners: Vec<_> = if paired {
+        curves.iter().map(|v| Partners::new(v)).collect()
+    } else {
+        Vec::new()
+    };
+    let mut choices = vec![0; curves.len()];
+    let mut total = Total::default();
+    let mut info = Info::default();
+    let mut list = Shortlist::<N> {
+        moves: Vec::with_capacity(N + 1),
+        initial_rate: 0,
+    };
+    for f in 1..curves.len() {
+        list.collect(curves, &partners, &choices, total, f);
+        for candidate in &list.moves {
+            info.trials += 1;
+            if !guard(&choices, candidate.change) {
+                info.rejected += 1;
+                continue;
+            }
+            choices[f] = candidate.change.first.1;
+            if let Some((g, b)) = candidate.change.second {
+                choices[g] = b;
+            }
+            total = candidate.total;
+            info.accepted += 1;
+            break;
+        }
+    }
+    (
+        Solution {
+            choices,
+            total,
+            exchanges: info.accepted,
+        },
+        info,
+    )
+}
+
 pub fn solve(curves: &[Vec<Point>], paired: bool) -> Solution {
     assert!(curves.iter().all(|v| v.first().is_some_and(|p| p.retain
         && p.pixel == 0
         && p.edge == 0
         && p.tile == 0
         && p.rate == 0)));
-    if let Some(solution) = solve_i64_if_bounded(curves, paired) {
-        return solution;
-    }
-    let mut choices = vec![0; curves.len()];
-    let mut total = Total::default();
-    let mut exchanges = 0;
-    for f in 1..curves.len() {
-        let mut best = None;
-        for (a, &point) in curves[f].iter().enumerate() {
-            if a == choices[f] {
-                continue;
-            }
-            let base = total.exchange(curves[f][choices[f]], point);
-            if base.feasible() && base.rate < total.rate {
-                let key = (
-                    base.rate,
-                    base.pixel,
-                    base.edge,
-                    base.tile,
-                    usize::MAX,
-                    a,
-                    0,
-                );
-                if best.as_ref().is_none_or(|(old, _, _, _)| key < *old) {
-                    best = Some((key, a, None, base));
-                }
-            }
-            if !paired {
-                continue;
-            }
-            for g in 1..curves.len() {
-                if g == f {
-                    continue;
-                }
-                for (b, &other) in curves[g].iter().enumerate() {
-                    if b == choices[g] {
-                        continue;
-                    }
-                    let candidate = base.exchange(curves[g][choices[g]], other);
-                    if !candidate.feasible() || candidate.rate >= total.rate {
-                        continue;
-                    }
-                    let key = (
-                        candidate.rate,
-                        candidate.pixel,
-                        candidate.edge,
-                        candidate.tile,
-                        g,
-                        a,
-                        b,
-                    );
-                    if best.as_ref().is_none_or(|(old, _, _, _)| key < *old) {
-                        best = Some((key, a, Some((g, b)), candidate));
-                    }
-                }
-            }
-        }
-        if let Some((_, a, other, new_total)) = best {
-            choices[f] = a;
-            if let Some((g, b)) = other {
-                choices[g] = b;
-            }
-            total = new_total;
-            exchanges += 1;
-        }
-    }
-    Solution {
-        choices,
-        total,
-        exchanges,
-    }
-}
-
-fn solve_i64_if_bounded(curves: &[Vec<Point>], paired: bool) -> Option<Solution> {
-    #[derive(Clone, Copy, Default)]
-    struct Point64 {
-        pixel: i64,
-        edge: i64,
-        tile: i64,
-        rate: i64,
-    }
-    let max_sum = curves.iter().try_fold(0i128, |sum, curve| {
-        let m = curve
-            .iter()
-            .filter_map(|p| {
-                p.pixel
-                    .checked_abs()?
-                    .max(p.edge.checked_abs()?)
-                    .max(p.tile.checked_abs()?)
-                    .into()
-            })
-            .max()
-            .unwrap_or(0);
-        // Each curve contributes at most one active point; `exchange` computes
-        // `total + new - old` so any intermediate can reach at most `2 * sum`.
-        sum.checked_add(m)
-    })?;
-    if max_sum > i128::from(i64::MAX / 2) {
-        return None;
-    }
-    let curves64: Vec<Vec<Point64>> = curves
-        .iter()
-        .map(|curve| {
-            curve
-                .iter()
-                .map(|p| Point64 {
-                    pixel: p.pixel as i64,
-                    edge: p.edge as i64,
-                    tile: p.tile as i64,
-                    rate: p.rate,
-                })
-                .collect()
-        })
-        .collect();
-    type Key64 = (i64, i64, i64, i64, usize, usize, usize);
-    struct Best64 {
-        key: Key64,
-        a: usize,
-        other: Option<(usize, usize)>,
-        total: Point64,
-    }
-    let mut choices = vec![0; curves64.len()];
-    let mut total = Point64::default();
-    let mut exchanges = 0;
-    for f in 1..curves64.len() {
-        let mut best: Option<Best64> = None;
-        let old_f = curves64[f][choices[f]];
-        for (a, &point) in curves64[f].iter().enumerate() {
-            if a == choices[f] {
-                continue;
-            }
-            let base = Point64 {
-                pixel: total.pixel + point.pixel - old_f.pixel,
-                edge: total.edge + point.edge - old_f.edge,
-                tile: total.tile + point.tile - old_f.tile,
-                rate: total.rate + point.rate - old_f.rate,
-            };
-            if base.pixel <= 0 && base.edge <= 0 && base.tile <= 0 && base.rate < total.rate {
-                let key = (
-                    base.rate,
-                    base.pixel,
-                    base.edge,
-                    base.tile,
-                    usize::MAX,
-                    a,
-                    0,
-                );
-                if best.as_ref().is_none_or(|old| key < old.key) {
-                    best = Some(Best64 {
-                        key,
-                        a,
-                        other: None,
-                        total: base,
-                    });
-                }
-            }
-            if !paired {
-                continue;
-            }
-            for g in 1..curves64.len() {
-                if g == f {
-                    continue;
-                }
-                let old_g = curves64[g][choices[g]];
-                for (b, &other) in curves64[g].iter().enumerate() {
-                    if b == choices[g] {
-                        continue;
-                    }
-                    let cand = Point64 {
-                        pixel: base.pixel + other.pixel - old_g.pixel,
-                        edge: base.edge + other.edge - old_g.edge,
-                        tile: base.tile + other.tile - old_g.tile,
-                        rate: base.rate + other.rate - old_g.rate,
-                    };
-                    if cand.pixel > 0 || cand.edge > 0 || cand.tile > 0 || cand.rate >= total.rate {
-                        continue;
-                    }
-                    let key = (cand.rate, cand.pixel, cand.edge, cand.tile, g, a, b);
-                    if best.as_ref().is_none_or(|old| key < old.key) {
-                        best = Some(Best64 {
-                            key,
-                            a,
-                            other: Some((g, b)),
-                            total: cand,
-                        });
-                    }
-                }
-            }
-        }
-        if let Some(chosen) = best {
-            choices[f] = chosen.a;
-            if let Some((g, b)) = chosen.other {
-                choices[g] = b;
-            }
-            total = chosen.total;
-            exchanges += 1;
-        }
-    }
-    Some(Solution {
-        choices,
-        total: Total {
-            pixel: i128::from(total.pixel),
-            edge: i128::from(total.edge),
-            tile: i128::from(total.tile),
-            rate: total.rate,
-        },
-        exchanges,
-    })
+    search::<1>(curves, paired, |_, _| true).0
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_search_matches_exhaustive_order_including_wide_costs_and_ties() {
+        check_partners::<1>();
+        check_partners::<8>();
+    }
+
+    fn check_partners<const N: usize>() {
+        let mut seed = 73u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            i64::from(seed >> 29) - 4
+        };
+        for len in [1, GROUP - 1, GROUP, GROUP + 1, 31, 256] {
+            let curve: Vec<_> = (0..len)
+                .map(|_| Point {
+                    pixel: i128::from(next()) << 70,
+                    tile: i128::from(next()),
+                    edge: i128::from(next()),
+                    rate: next(),
+                    ..Point::keep(8)
+                })
+                .collect();
+            let index = Partners::new(&curve);
+            for chosen in 0..len {
+                let base = Total {
+                    rate: next(),
+                    ..Total::default()
+                };
+                let mut list = Shortlist::<N> {
+                    moves: Vec::new(),
+                    initial_rate: 0,
+                };
+                index.visit(&curve, (2, chosen), (1, 3), base, &mut list);
+                let mut expected = Vec::new();
+                for (b, &point) in curve.iter().enumerate() {
+                    let t = base.exchange(curve[chosen], point);
+                    if b != chosen && t.rate < 0 && t.feasible() {
+                        expected.push((t.rate, t.pixel, t.edge, t.tile, 2, 3, b));
+                    }
+                }
+                expected.sort_unstable();
+                expected.truncate(N);
+                assert_eq!(
+                    list.moves.iter().map(|m| m.key).collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+    }
+
     #[test]
     fn paired_exchange_crosses_a_barrier_that_no_single_feasible_move_can_cross() {
         let keep = Point::keep(8);

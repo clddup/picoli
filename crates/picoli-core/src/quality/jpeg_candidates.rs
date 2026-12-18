@@ -51,7 +51,7 @@ pub(super) fn generate(
                     analysis,
                     candidates,
                     strength,
-                    Some(probe.prepared),
+                    probe.prepared,
                 );
             }
         }
@@ -59,8 +59,10 @@ pub(super) fn generate(
     Err(Error::Argument("executor did not return all JPEG probes"))
 }
 
+const SHAPES: [Shape; 3] = [Shape::Detail, Shape::Spectrum, Shape::Standard];
+
 struct SamplingProbe {
-    prepared: jpeg::PreparedSampling,
+    prepared: Option<jpeg::PreparedSampling>,
     candidates: Vec<Candidate>,
     rejected: Vec<Job>,
     max_scale: u16,
@@ -72,6 +74,14 @@ fn probe(
     strength: Strength,
     sampling: u16,
 ) -> Result<SamplingProbe, Error> {
+    if jpeg::rejects_finest(reference, analysis, strength, sampling)? {
+        return Ok(SamplingProbe {
+            prepared: None,
+            candidates: Vec::new(),
+            rejected: SHAPES.map(|shape| Job::Jpeg { sampling, shape }).into(),
+            max_scale: 0,
+        });
+    }
     let mut prepared = jpeg::PreparedSampling::new(reference, sampling)?;
     let mut max_scale = 0;
     let mut candidates = Vec::new();
@@ -80,7 +90,7 @@ fn probe(
     let pixels = u64::from(reference.pixels.width()) * u64::from(reference.pixels.height());
     // At scale 1 all shapes use the same all-one tables, including rejection.
     let mut finest_score = None;
-    for shape in [Shape::Detail, Shape::Spectrum, Shape::Standard] {
+    for shape in SHAPES {
         let Some(c) = probe_shape(
             reference,
             analysis,
@@ -112,7 +122,7 @@ fn probe(
         candidates.push(c);
     }
     Ok(SamplingProbe {
-        prepared,
+        prepared: Some(prepared),
         candidates,
         rejected,
         max_scale,

@@ -203,3 +203,19 @@ fn projected_actual_codec_path_removes_injected_error_without_dc_or_chroma_chang
         reference.pixels
     );
 }
+
+#[test]
+fn folded_moments_equal_full_spatial_products_for_every_frequency() {
+    let a = core::array::from_fn(|i| (i as i64 * 73_703) % (1 << 22));
+    let b = core::array::from_fn(|i| (i as i64 * 715_217_691) % (1 << 31) - (1 << 30));
+    let moments = Moments::fold(&a, &b);
+    for (f, basis) in BASIS.iter().enumerate() {
+        let mut expected = (0, 0);
+        for (i, &v) in basis.iter().enumerate() {
+            let v = i64::from(v);
+            expected.0 += a[i] * v * v;
+            expected.1 += b[i] * v;
+        }
+        assert_eq!(moments.dot(f), expected, "frequency {f}");
+    }
+}

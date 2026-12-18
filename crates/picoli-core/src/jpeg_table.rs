@@ -142,56 +142,112 @@ pub(crate) fn split_luma(
     };
     let frame =
         coefficient_io::capture_spectrum(&current.data, reference, sampling, admit.coefficients)?;
+    let Some(candidate) = scan_candidate(reference, analysis, current, &frame, &admit)? else {
+        return Ok(());
+    };
+    if candidate.bytes < current.bytes {
+        candidates.push(candidate);
+    }
+    band::try_band(
+        source, reference, analysis, candidates, strength, sampling, frame,
+    )
+}
+
+/// Try scan coding directly on the original only when RGB re-encoding lost.
+/// Never charge a second decode to normal lossy winners.
+pub(crate) fn repack(
+    source: &[u8],
+    reference: &Reference,
+    analysis: &Analysis,
+    candidates: &Vec<Candidate>,
+    original: &Candidate,
+) -> Result<Option<Candidate>, Error> {
+    let Some(admit) = resources::preflight(source, reference, analysis, candidates, original, 444)
+    else {
+        return Ok(None);
+    };
+    let Some(frame) = coefficient_io::capture_source(source, reference, admit.coefficients)? else {
+        return Ok(None);
+    };
+    let Some(candidate) = scan_candidate(reference, analysis, original, &frame, &admit)? else {
+        return Ok(None);
+    };
+    drop(frame);
+    if candidate.bytes >= original.bytes
+        || crate::decode_with_budget(&candidate.data, analysis.memory_budget_bytes)?.pixels
+            != reference.pixels
+    {
+        return Ok(None);
+    }
+    Ok(Some(candidate))
+}
+
+fn luma_cuts(bytes: usize, reference: &Reference) -> [u8; 2] {
     // Dense spectra profit from a later split. Sparse ones concentrate most
     // magnitude bits in the first two AC coefficients. Never price on metadata.
-    let payload = current.bytes.saturating_sub(reference.jpeg_metadata.len());
-    let cuts = if payload as u64 * 3 > frame.width as u64 * frame.height as u64 {
+    let payload = bytes.saturating_sub(reference.jpeg_metadata.len());
+    let (w, h) = reference.pixels.dimensions();
+    if payload as u64 * 3 > u64::from(w) * u64::from(h) {
         [10, 42]
     } else {
         [3, 21]
-    };
+    }
+}
+
+fn scan_candidate(
+    reference: &Reference,
+    analysis: &Analysis,
+    current: &Candidate,
+    frame: &zune_jpeg::QuantizedCoefficients,
+    admit: &Admission,
+) -> Result<Option<Candidate>, Error> {
+    let from_source = matches!(current.parameters, Parameters::Original { .. });
+    let cuts = luma_cuts(current.bytes, reference);
     let coding = Coding {
         scans: 4,
         eob_runs: true,
         scan_huffman: true,
     };
-    let Some((data, bits)) = coefficient_io::serialize_layout(
+    let Some((data, bits)) = coefficient_io::write_layout(
         reference,
-        &frame,
+        frame,
         coding,
         admit.output_limit,
         Some(cuts),
+        from_source,
     )?
     else {
-        return Ok(());
+        return Ok(None);
     };
-    if data.len() < current.bytes {
-        if cfg!(debug_assertions)
-            && crate::decode_with_budget(&data, analysis.memory_budget_bytes)?.pixels
-                != crate::decode_with_budget(&current.data, analysis.memory_budget_bytes)?.pixels
-        {
-            return Err(Error::Encoding("JPEG scan partition changed pixels".into()));
-        }
-        let control = Box::new(current.parameters.clone());
-        let (suffix, parameters) = if bits == 0 {
-            ("split-luma", Parameters::JpegSplitLuma { control, cuts })
-        } else {
-            (
-                "adaptive-successive-luma",
-                Parameters::JpegSuccessiveLuma { control, bits },
-            )
-        };
-        candidates.push(Candidate {
-            id: format!("{}-{suffix}", current.id),
-            parameters,
-            bytes: data.len(),
-            data,
-            score: current.score.clone(),
-        });
+    if !from_source
+        && cfg!(debug_assertions)
+        && data.len() < current.bytes
+        && crate::decode_with_budget(&data, analysis.memory_budget_bytes)?.pixels
+            != crate::decode_with_budget(&current.data, analysis.memory_budget_bytes)?.pixels
+    {
+        return Err(Error::Encoding("JPEG scan partition changed pixels".into()));
     }
-    band::try_band(
-        source, reference, analysis, candidates, strength, sampling, frame,
-    )
+    let prefix = if from_source {
+        "jpeg-source-coefficients"
+    } else {
+        &current.id
+    };
+    let control = Box::new(current.parameters.clone());
+    let (suffix, parameters) = if bits == 0 {
+        ("split-luma", Parameters::JpegSplitLuma { control, cuts })
+    } else {
+        (
+            "adaptive-successive-luma",
+            Parameters::JpegSuccessiveLuma { control, bits },
+        )
+    };
+    Ok(Some(Candidate {
+        id: format!("{prefix}-{suffix}"),
+        parameters,
+        bytes: data.len(),
+        data,
+        score: current.score.clone(),
+    }))
 }
 
 pub(crate) fn refine(

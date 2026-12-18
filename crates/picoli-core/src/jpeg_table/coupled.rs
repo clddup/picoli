@@ -1,154 +1,26 @@
 //! One natural-frequency pass, fixed top8 move shortlist. Evaluate the complete
 //! accumulated Q14/current-Jacobian field before each commit, including cross
 //! terms. This is exact only within that approximate model, not actual JPEG RGB.
+pub(super) use super::solver::Info;
 use super::{
     model::Model,
     projection::{self, basis::BASIS},
-    solver::{Point, Solution, Total},
+    solver::{Change, Point, Solution},
 };
 use crate::{Error, analysis::Analysis};
 use image::RgbImage;
-use serde::Serialize;
 use zune_jpeg::QuantizedCoefficients;
 #[cfg(test)]
 const Q: i128 = 256 * (1 << 14);
-const SHORTLIST: usize = 8;
 
-#[derive(Default, Serialize)]
-pub struct Info {
-    pub trials: usize,
-    pub rejected: usize,
-    pub accepted: usize,
-}
-#[derive(Clone, Copy, Debug)]
-struct Change {
-    first: (usize, usize),
-    second: Option<(usize, usize)>,
-}
-type Key = (i64, i128, i128, i128, usize, usize, usize);
-struct Move {
-    key: Key,
-    change: Change,
-    total: Total,
-}
-fn exchange(t: Total, old: Point, new: Point) -> Total {
-    Total {
-        pixel: t.pixel + new.pixel - old.pixel,
-        edge: t.edge + new.edge - old.edge,
-        tile: t.tile + new.tile - old.tile,
-        rate: t.rate + new.rate - old.rate,
-    }
-}
-fn feasible(t: Total) -> bool {
-    t.pixel <= 0 && t.edge <= 0 && t.tile <= 0
-}
-fn offer(moves: &mut Vec<Move>, candidate: Move) {
-    if moves.len() == SHORTLIST && candidate.key >= moves[SHORTLIST - 1].key {
-        return;
-    }
-    let i = moves
-        .binary_search_by(|m| m.key.cmp(&candidate.key))
-        .unwrap_or_else(|i| i);
-    moves.insert(i, candidate);
-    if moves.len() > SHORTLIST {
-        moves.pop();
-    }
-}
 fn search(
     curves: &[Vec<Point>],
     paired: bool,
-    mut guard: impl FnMut(&[usize], Change) -> bool,
+    guard: impl FnMut(&[usize], Change) -> bool,
 ) -> (Solution, Info) {
-    let mut choices = vec![0; curves.len()];
-    let mut total = Total::default();
-    let mut info = Info::default();
-    for f in 1..curves.len() {
-        let mut moves = Vec::with_capacity(SHORTLIST + 1);
-        for (a, &point) in curves[f].iter().enumerate() {
-            if a == choices[f] {
-                continue;
-            }
-            let base = exchange(total, curves[f][choices[f]], point);
-            if feasible(base) && base.rate < total.rate {
-                offer(
-                    &mut moves,
-                    Move {
-                        key: (
-                            base.rate,
-                            base.pixel,
-                            base.edge,
-                            base.tile,
-                            usize::MAX,
-                            a,
-                            0,
-                        ),
-                        change: Change {
-                            first: (f, a),
-                            second: None,
-                        },
-                        total: base,
-                    },
-                );
-            }
-            if !paired {
-                continue;
-            }
-            for g in 1..curves.len() {
-                if g == f {
-                    continue;
-                }
-                for (b, &other) in curves[g].iter().enumerate() {
-                    if b == choices[g] {
-                        continue;
-                    }
-                    let candidate = exchange(base, curves[g][choices[g]], other);
-                    if feasible(candidate) && candidate.rate < total.rate {
-                        offer(
-                            &mut moves,
-                            Move {
-                                key: (
-                                    candidate.rate,
-                                    candidate.pixel,
-                                    candidate.edge,
-                                    candidate.tile,
-                                    g,
-                                    a,
-                                    b,
-                                ),
-                                change: Change {
-                                    first: (f, a),
-                                    second: Some((g, b)),
-                                },
-                                total: candidate,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        for candidate in moves {
-            info.trials += 1;
-            if guard(&choices, candidate.change) {
-                choices[f] = candidate.change.first.1;
-                if let Some((g, b)) = candidate.change.second {
-                    choices[g] = b;
-                }
-                total = candidate.total;
-                info.accepted += 1;
-                break;
-            }
-            info.rejected += 1;
-        }
-    }
-    (
-        Solution {
-            choices,
-            total,
-            exchanges: info.accepted,
-        },
-        info,
-    )
+    super::solver::search::<8>(curves, paired, guard)
 }
+
 struct State<'a> {
     model: &'a Model,
     #[cfg(test)]
@@ -162,6 +34,7 @@ struct State<'a> {
     // out-of-bounds pixels in odd edge blocks hold [0, 0] factors.
     block_factors: Vec<[[i32; 2]; 64]>,
     block_field: Vec<[i64; 64]>,
+    interior: Vec<bool>,
     base_dequant: Vec<[i32; 64]>,
     cur_dequant: Vec<[i32; 64]>,
     pixel: i128,
@@ -250,7 +123,16 @@ impl<'a> State<'a> {
             .map_err(|_| Error::Limit("coupled dequant cache allocation failed"))?;
         cur_dequant.extend_from_slice(&base_dequant);
 
+        let interior = block_factors
+            .iter()
+            .map(|block| {
+                block
+                    .iter()
+                    .all(|&[a, _]| a & ((1 << 18) - 1) == 0 && (0..=8 << 18).contains(&a))
+            })
+            .collect();
         Ok(Self {
+            interior,
             model,
             #[cfg(test)]
             frame,
@@ -396,6 +278,35 @@ impl<'a> State<'a> {
         cost
     }
 
+    // Without clipping the quadratic factor is weight * 2^18.
+    // Factor that scale out of the entire sum, including the linear term.
+    #[inline(always)]
+    fn interior_cost(
+        bf: &[[i32; 2]; 64],
+        field: &[i64; 64],
+        basis_f: &[i16; 64],
+        basis_g: Option<&[i16; 64]>,
+        a: i64,
+        b: i64,
+    ) -> i128 {
+        let mut sum = 0i64;
+        let mut large = 0u64;
+        for t in 0..64 {
+            let step = a * i64::from(basis_f[t]) + basis_g.map_or(0, |bg| b * i64::from(bg[t]));
+            let [fa, fb] = bf[t];
+            let old = field[t];
+            large |= old.unsigned_abs() | (i64::from(fb).unsigned_abs() << 4);
+            let v = (2 * old + step) * i64::from(fa >> 18) - (i64::from(fb) << 5);
+            sum = sum.wrapping_add(v.wrapping_mul(step));
+        }
+        // For |field| < 2^30 and |fb| < 2^26, |step| <= 2^21,
+        // the complete sum fits 64 bits. Discard speculative sums otherwise.
+        if large >= 1 << 30 {
+            return Self::wide_block_cost(bf, field, basis_f, basis_g, a, b);
+        }
+        i128::from(sum) << 18
+    }
+
     fn pixel_cost(&self, change: Change) -> i128 {
         let mut cost = 0;
         let basis_f = &BASIS[change.first.0];
@@ -403,14 +314,13 @@ impl<'a> State<'a> {
         for index in 0..self.model.raw.len() {
             let (a, b) = self.step(index, change);
             if a != 0 || b != 0 {
-                cost += Self::block_cost(
-                    &self.block_factors[index],
-                    &self.block_field[index],
-                    basis_f,
-                    basis_g,
-                    a,
-                    b,
-                );
+                let bf = &self.block_factors[index];
+                let field = &self.block_field[index];
+                cost += if self.interior[index] && a.unsigned_abs() + b.unsigned_abs() <= 512 {
+                    Self::interior_cost(bf, field, basis_f, basis_g, a, b)
+                } else {
+                    Self::block_cost(bf, field, basis_f, basis_g, a, b)
+                };
             }
         }
         cost

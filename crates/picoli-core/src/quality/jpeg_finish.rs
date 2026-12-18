@@ -306,5 +306,15 @@ pub fn finish_jpeg_candidates(
     if winner_sampling != Some(420) && pixels <= 2_500_000 {
         refine_jpeg_chroma_fast(source, reference, analysis, candidates, strength)?;
     }
+    if let Some(winner) = best(candidates.iter(), strength)
+        && matches!(winner.parameters, Parameters::Original { .. })
+    {
+        if let Some(repacked) =
+            crate::jpeg_table::repack(source, reference, analysis, candidates, winner)?
+        {
+            candidates.push(repacked);
+        }
+        return Ok(());
+    }
     crate::jpeg_table::split_luma(source, reference, analysis, candidates, strength)
 }

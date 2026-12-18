@@ -282,3 +282,20 @@ fn coupled_real_codec_path_removes_error_and_preserves_dc_chroma_and_full_rgb() 
         reference.pixels
     );
 }
+
+#[test]
+fn scaled_interior_cost_matches_wide_math_at_fast_path_boundaries() {
+    let mut factors = core::array::from_fn(|i| [((i % 9) as i32) << 18, (i as i32 - 32) << 20]);
+    for limit in [(1 << 30) - 1, 1 << 30, 1 << 36] {
+        let field = core::array::from_fn(|i| if i % 3 == 0 { limit } else { -limit });
+        for linear in [-(1 << 26), (1 << 26) - 1, i32::MAX] {
+            factors[3][1] = linear;
+            for (other, a, b) in [(None, -512, 0), (Some(&BASIS[17]), 128, -384)] {
+                assert_eq!(
+                    State::interior_cost(&factors, &field, &BASIS[9], other, a, b),
+                    State::wide_block_cost(&factors, &field, &BASIS[9], other, a, b)
+                );
+            }
+        }
+    }
+}

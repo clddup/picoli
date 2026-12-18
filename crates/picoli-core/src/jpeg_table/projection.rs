@@ -40,6 +40,44 @@ pub(super) fn factors(source: [i32; 3], current: [u8; 3], weight: u8) -> (i64, i
     let b = 4 * e[0] * jac[0] + e[1] * jac[1] + e[2] * jac[2];
     (i64::from(weight) * a, i64::from(weight) * b)
 }
+
+// Mirroring an IDCT basis changes only the sign on odd frequencies.
+// Fold four quadrants before projecting the 63 AC frequencies. Squaring
+// erases both signs, so the quadratic moment shares a single folded plane.
+struct Moments {
+    square: [i64; 16],
+    linear: [[i64; 16]; 4],
+}
+impl Moments {
+    fn fold(a: &[i64; 64], b: &[i64; 64]) -> Self {
+        let mut result = Self {
+            square: [0; 16],
+            linear: [[0; 16]; 4],
+        };
+        for i in 0..16 {
+            let top = i / 4 * 8 + i % 4;
+            let ids = [top, top ^ 7, top ^ 56, top ^ 63];
+            result.square[i] = ids.map(|j| a[j]).into_iter().sum();
+            let [l, r, u, v] = ids.map(|j| b[j]);
+            result.linear[0][i] = l + r + u + v;
+            result.linear[1][i] = l - r + u - v;
+            result.linear[2][i] = l + r - u - v;
+            result.linear[3][i] = l - r - u + v;
+        }
+        result
+    }
+    fn dot(&self, f: usize) -> (i64, i64) {
+        let linear = &self.linear[(f & 1) + 2 * ((f / 8) & 1)];
+        let (mut pa, mut pb) = (0, 0);
+        for (i, &value) in linear.iter().enumerate() {
+            let basis = i64::from(BASIS[f][i / 4 * 8 + i % 4]);
+            pa += basis * basis * self.square[i];
+            pb += basis * value;
+        }
+        (pa, pb)
+    }
+}
+
 /// Keep the frozen research entry point and its assertions in source tests.
 #[cfg(test)]
 pub fn build(
@@ -113,6 +151,7 @@ pub fn build_bounded(
             }
             block_weight += u64::from(w);
         }
+        let moments = Moments::fold(&a, &b);
         for natural in 1..64 {
             let old_dequant = i32::from(frame.components[0].quantization_table[natural])
                 * i32::from(old[natural]);
@@ -121,22 +160,18 @@ pub fn build_bounded(
             baseline_edge[natural] += i128::from(block_weight * (err_abs * err_abs));
             // The two local dot products fit i64 for 8-bit RGB/weights1..8;
             // scale linear moments only after summing, then use wide curve math.
-            let (mut pa, mut pb) = (0i64, 0i64);
-            for ((&basis, &a), &b) in BASIS[natural].iter().zip(&a).zip(&b) {
-                let basis = i64::from(basis);
-                pa += basis * basis * a;
-                pb += basis * b;
-            }
+            let (pa, pb) = moments.dot(natural);
             let key = (source[natural], old_dequant);
-            // Lookup is allocation-free; charge before entry() can allocate the
-            // first/root node or split a partially filled node.
-            if !hist[natural].contains_key(&key) {
-                if count == allowance {
-                    return Ok(None);
+            let entry = match hist[natural].entry(key) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    if count == allowance {
+                        return Ok(None);
+                    }
+                    count += 1;
+                    e.insert(Entry::default())
                 }
-                count += 1;
-            }
-            let entry = hist[natural].entry(key).or_default();
+            };
             entry.weight += block_weight;
             entry.pixel_a += i128::from(pa);
             entry.pixel_b -= i128::from(pb) << 23;

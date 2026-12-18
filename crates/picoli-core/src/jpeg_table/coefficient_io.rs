@@ -124,6 +124,21 @@ pub fn capture_generated(
     Ok(captured)
 }
 
+/// The source is already strictly decoded. Coefficient capture additionally
+/// requires complete, supported planes within the reserved payload.
+pub(super) fn capture_source(
+    bytes: &[u8],
+    reference: &Reference,
+    payload: u64,
+) -> Result<Option<QuantizedCoefficients>, Error> {
+    let (width, height) = reference.pixels.dimensions();
+    match capture_limited(bytes, width as usize, height as usize, payload) {
+        Ok(captured) => Ok(Some(captured.frame)),
+        Err(Error::InvalidJpeg(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 pub(super) fn capture_spectrum(
     bytes: &[u8],
     reference: &Reference,
@@ -279,6 +294,17 @@ pub(super) fn serialize_layout(
     limit: usize,
     cuts: Option<[u8; 2]>,
 ) -> Result<Option<(Vec<u8>, u8)>, Error> {
+    write_layout(reference, frame, coding, limit, cuts, false)
+}
+
+pub(super) fn write_layout(
+    reference: &Reference,
+    frame: &QuantizedCoefficients,
+    coding: Coding,
+    limit: usize,
+    cuts: Option<[u8; 2]>,
+    from_source: bool,
+) -> Result<Option<(Vec<u8>, u8)>, Error> {
     let mut data = Vec::new();
     data.try_reserve_exact(limit)
         .map_err(|_| Error::Limit("JPEG output allocation failed"))?;
@@ -290,6 +316,9 @@ pub(super) fn serialize_layout(
     match encode(reference, frame, coding, cuts, &mut output) {
         Ok(bits) => Ok(Some((reference.jpeg_metadata.attach(output.data)?, bits))),
         Err(EncodingError::IoError(_)) if output.exceeded => Ok(None),
+        // Legal source JPEGs can use e.g. separate Cb/Cr quantizers. For
+        // generated frames the same rejection is always an internal error.
+        Err(EncodingError::InvalidConfiguration(_)) if from_source => Ok(None),
         Err(e) => Err(Error::Encoding(e.to_string())),
     }
 }

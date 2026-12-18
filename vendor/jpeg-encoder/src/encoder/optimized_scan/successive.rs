@@ -2,8 +2,8 @@
 //! One or two initial scans transmit coarse magnitudes. Later scans send signs for
 //! newly significant coefficients and correction bits for existing ones.
 use super::{
-    AlignedBlock, CodingClass, Component, EncodingError, HuffmanTable, JfifWrite, JfifWriter, Vec,
-    measured, write_initial_band,
+    AlignedBlock, CodingClass, Component, EncodingError, HuffmanTable, InitialBand, JfifWrite,
+    JfifWriter, Vec, measured,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -159,29 +159,6 @@ impl JfifWrite for Trial<'_> {
     }
 }
 
-// Entropy bits + DHT + SOS give a safe byte lower bound. Stuffing can
-// only increase the real length. Only close contests need exact counting.
-fn byte_floor(blocks: &[AlignedBlock], start: usize, end: usize) -> usize {
-    use crate::progressive::{AcEvent, initial_ac_events};
-    let mut counts = [0u32; 257];
-    counts[256] = 1;
-    let mut payload = 0usize;
-    initial_ac_events(blocks, start, end, 0, 0, |e| {
-        if let AcEvent::Symbol { symbol, bits, .. } = e {
-            counts[symbol as usize] += 1;
-            payload += usize::from(bits);
-        }
-        Ok::<(), core::convert::Infallible>(())
-    })
-    .unwrap_or_else(|never| match never {});
-    let table = HuffmanTable::new_optimized(counts);
-    for &symbol in table.values() {
-        payload += usize::from(table.get_for_value(symbol).0) * counts[symbol as usize] as usize;
-    }
-    // DHT (21 bytes plus symbols) and single-component SOS (10 bytes).
-    31 + table.values().len() + payload.div_ceil(8)
-}
-
 // Each layout includes the actual DHT/SOS, padding and byte stuffing. Append
 // a challenger after the incumbent, stopping as soon as it cannot win.
 fn best_initial(
@@ -198,10 +175,17 @@ fn best_initial(
     let mut data = Vec::new();
     data.try_reserve_exact(limit).ok()?;
     let encode = |data: &mut Vec<u8>, cut: usize, limit| {
+        let first = InitialBand::plan(blocks, 1, cut, 0, shift);
+        let second = (cut < 64).then(|| InitialBand::plan(blocks, cut, 64, 0, shift));
+        // Reuse both frequency passes; never emit a challenger whose
+        // headers and entropy bits alone cannot fit the strict cap.
+        if first.floor + second.as_ref().map_or(0, |band| band.floor) > limit - data.len() {
+            return Err(EncodingError::InvalidConfiguration("AC trial size limit"));
+        }
         let mut writer = JfifWriter::new(Trial { data, limit });
-        write_initial_band(&mut writer, component, blocks, 1, cut, 0, shift)?;
-        if cut < 64 {
-            write_initial_band(&mut writer, component, blocks, cut, 64, 0, shift)?;
+        first.write(&mut writer, component, blocks)?;
+        if let Some(band) = second {
+            band.write(&mut writer, component, blocks)?;
         }
         Ok::<_, EncodingError>(())
     };
@@ -231,7 +215,7 @@ pub(in crate::encoder) fn adaptive(
     let shift = if bands[0].1 == 10 { 2 } else { 1 };
     let bound: usize = bands
         .iter()
-        .map(|&(a, b)| byte_floor(blocks, a as usize, b as usize))
+        .map(|&(a, b)| InitialBand::plan(blocks, a as usize, b as usize, 0, 0).floor)
         .sum();
     let limit = bound.checked_mul(2)?.min(scratch);
     let mut data = best_initial(component, blocks, shift, limit)?;
@@ -280,9 +264,19 @@ mod tests {
         }
         for n in [1, 2, 32, 128] {
             for (a, b) in [(1, 3), (3, 21), (21, 64), (1, 10), (10, 42), (42, 64)] {
-                let floor = byte_floor(&blocks[..n], a, b);
-                let bytes = measured(&component, &blocks[..n], a, b, 0).unwrap();
-                assert!(floor as u64 <= bytes);
+                for low in 0..=2 {
+                    let band = InitialBand::plan(&blocks[..n], a, b, 0, low);
+                    let mut data = Vec::new();
+                    band.write(&mut JfifWriter::new(&mut data), &component, &blocks[..n])
+                        .unwrap();
+                    assert!(band.floor <= data.len());
+                    if low == 0 {
+                        assert_eq!(
+                            data.len() as u64,
+                            measured(&component, &blocks[..n], a, b, 0).unwrap()
+                        );
+                    }
+                }
             }
         }
     }

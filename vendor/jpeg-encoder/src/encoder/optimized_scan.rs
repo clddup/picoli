@@ -19,43 +19,94 @@ pub(super) fn write_band<W: JfifWrite>(
     end: usize,
     restart: u16,
 ) -> Result<(), EncodingError> {
-    write_initial_band(writer, component, blocks, start, end, restart, 0)
+    let band = InitialBand::plan(blocks, start, end, restart, 0);
+    band.write(writer, component, blocks)
 }
 
-fn write_initial_band<W: JfifWrite>(
-    writer: &mut JfifWriter<W>,
-    component: &Component,
-    blocks: &[AlignedBlock],
+struct InitialBand {
     start: usize,
     end: usize,
     restart: u16,
     low: u8,
-) -> Result<(), EncodingError> {
-    let mut frequencies = [0u32; 257];
-    frequencies[256] = 1;
-    progressive::initial_ac_events(blocks, start, end, restart, low, |event| {
-        if let AcEvent::Symbol { symbol, .. } = event {
-            frequencies[usize::from(symbol)] += 1;
-        }
-        Ok::<(), core::convert::Infallible>(())
-    })
-    .unwrap_or_else(|never| match never {});
-    let table = HuffmanTable::new_optimized(frequencies);
-    writer.write_huffman_segment(CodingClass::Ac, component.ac_huffman_table, &table)?;
-    writer.write_scan_header_at(&[component], Some((start as u8, end as u8 - 1)), 0, low)?;
-    progressive::initial_ac_events(blocks, start, end, restart, low, |event| match event {
-        AcEvent::Symbol {
-            symbol,
-            value,
-            bits,
-        } => writer.huffman_encode_value(bits, symbol, value, &table),
-        AcEvent::Restart(number) => {
-            writer.finalize_bit_buffer()?;
-            writer.write_marker(Marker::RST(number))
-        }
-    })?;
-    writer.finalize_bit_buffer()
+    table: HuffmanTable,
+    #[cfg(feature = "experimental-coefficients")]
+    floor: usize,
 }
+
+impl InitialBand {
+    fn plan(blocks: &[AlignedBlock], start: usize, end: usize, restart: u16, low: u8) -> Self {
+        let mut freq = [0u32; 257];
+        freq[256] = 1;
+        progressive::initial_ac_events(blocks, start, end, restart, low, |event| {
+            if let AcEvent::Symbol { symbol, .. } = event {
+                freq[usize::from(symbol)] += 1;
+            }
+            Ok::<(), core::convert::Infallible>(())
+        })
+        .unwrap_or_else(|never| match never {});
+        let table = HuffmanTable::new_optimized(freq);
+        #[cfg(feature = "experimental-coefficients")]
+        let floor = Self::byte_floor(&table, &freq);
+        Self {
+            start,
+            end,
+            restart,
+            low,
+            table,
+            #[cfg(feature = "experimental-coefficients")]
+            floor,
+        }
+    }
+
+    // AC amplitude bits are in the low nibble; EOBRUN uses the high
+    // nibble instead, except for ZRL (0xf0), which has no extra bits.
+    #[cfg(feature = "experimental-coefficients")]
+    fn byte_floor(table: &HuffmanTable, freq: &[u32; 257]) -> usize {
+        let mut bits = 0;
+        for &s in table.values() {
+            let extra = if s & 15 == 0 && s != 0xf0 {
+                s >> 4
+            } else {
+                s & 15
+            };
+            bits += (table.get_for_value(s).0 + extra) as usize * freq[s as usize] as usize;
+        }
+        // DHT, single-component SOS and entropy bits, excluding stuffing.
+        31 + table.values().len() + bits.div_ceil(8)
+    }
+
+    fn write<W: JfifWrite>(
+        &self,
+        writer: &mut JfifWriter<W>,
+        component: &Component,
+        blocks: &[AlignedBlock],
+    ) -> Result<(), EncodingError> {
+        let table = &self.table;
+        let range = (self.start as u8, self.end as u8 - 1);
+        writer.write_huffman_segment(CodingClass::Ac, component.ac_huffman_table, table)?;
+        writer.write_scan_header_at(&[component], Some(range), 0, self.low)?;
+        progressive::initial_ac_events(
+            blocks,
+            self.start,
+            self.end,
+            self.restart,
+            self.low,
+            |event| match event {
+                AcEvent::Symbol {
+                    symbol,
+                    value,
+                    bits,
+                } => writer.huffman_encode_value(bits, symbol, value, table),
+                AcEvent::Restart(number) => {
+                    writer.finalize_bit_buffer()?;
+                    writer.write_marker(Marker::RST(number))
+                }
+            },
+        )?;
+        writer.finalize_bit_buffer()
+    }
+}
+
 /// Exact-byte DP result on analytical DCT frequency-shell endpoints plus the
 /// existing legacy split42. Not a new JPEG syntax or perceptual quality metric.
 #[cfg(feature = "experimental-coefficients")]

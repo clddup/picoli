@@ -61,3 +61,5 @@ Under the existing `experimental-coefficients` feature, `PreparedFdct` precomput
 ## Adaptive progressive AC layouts
 
 The experimental adaptive coefficient writer compares three initial luma layouts sharing the same refinement scans. For each chroma component it compares a single AC band against splits before zigzag positions 3 and 6. Decisions include serialized headers, padding and stuffing. A challenger must be strictly smaller and fit in the same bounded scratch space. Restart-coded frames retain the original layout. Quantization, DC scans and coefficients are unchanged.
+
+The initial AC scan trials now reuse each band's frequency pass and Huffman table to bound the DHT, SOS, amplitude and entropy bytes before writing. A challenger that cannot beat the incumbent even without byte stuffing is skipped. Surviving layouts retain their original trial order, scratch cap and exact byte comparison.

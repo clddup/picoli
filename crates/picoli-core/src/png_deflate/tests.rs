@@ -347,6 +347,28 @@ fn corrupt_tail_crc_and_unsupported_chunks_are_not_silently_rewritten() {
 }
 
 #[test]
+fn short_prefixes_and_tree_matches_roundtrip_across_window_slides() {
+    // Every record shares 3–5 leading bytes with a previous one. The long
+    // runs also exercise skipped positions and partial records at the tail.
+    let mut rows = Vec::new();
+    for i in 0..10_000_u32 {
+        rows.extend_from_slice(&[6, 12, 18, (i % 7) as u8, (i % 13) as u8, i as u8]);
+        if i % 97 == 0 {
+            rows.extend_from_slice(&[0; 258]);
+        }
+    }
+    for level in 10..=12 {
+        for len in [32_767, 32_768, 32_773, 32_774, rows.len()] {
+            let input = &rows[..len];
+            let stream = compress(input, Deflate::Residual(level)).unwrap().unwrap();
+            let decoded =
+                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&stream, len).unwrap();
+            assert_eq!(decoded, input, "level={level} length={len}");
+        }
+    }
+}
+
+#[test]
 fn close_graph_trials_keep_the_palette_of_the_shorter_actual_stream() {
     let flat = vec![0; 8192];
     let noisy: Vec<_> = (0..8192).map(|i| (i * 37) as u8).collect();
@@ -364,6 +386,11 @@ fn close_graph_trials_keep_the_palette_of_the_shorter_actual_stream() {
         let (data, palette, level) = choose_stream(original, 11, Some(graph)).unwrap().unwrap();
         assert_eq!(palette.is_some(), wins);
         let expected = if wins { trial } else { original };
-        assert_eq!(data, compress(expected, level).unwrap().unwrap());
+        let profile = if wins {
+            Deflate::Residual(level)
+        } else {
+            Deflate::Standard(level)
+        };
+        assert_eq!(data, compress(expected, profile).unwrap().unwrap());
     }
 }

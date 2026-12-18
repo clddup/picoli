@@ -428,6 +428,13 @@ impl Compressor {
         NonNull::new(unsafe { alloc_compressor(lvl.0 as _) }).map(|p| Compressor { p })
     }
 
+    /// Use the local near-optimal parser for quantized PNG residuals only.
+    #[cfg(not(feature = "dynamic"))]
+    pub fn enable_png_residuals(&mut self) {
+        // SAFETY: the compressor is live and exclusively borrowed.
+        unsafe { libdeflate_sys::libdeflate_enable_png_residuals(self.p.as_ptr()) }
+    }
+
     /// Returns the maximum number of bytes required to encode
     /// `n_bytes` as [`deflate`](https://tools.ietf.org/html/rfc1951)
     /// data. This is a hard upper-bound that assumes the worst

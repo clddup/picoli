@@ -29,6 +29,7 @@ sysinfo = { version = "=0.38.4", default-features = false, features = ["system"]
 zune-jpeg = { path = "vendor/zune-jpeg" }
 jpeg-encoder = { path = "vendor/jpeg-encoder" }
 libdeflater = { path = "vendor/libdeflater" }
+libdeflate-sys = { path = "vendor/libdeflate-sys" }
 
 [profile.release]
 lto = "thin"

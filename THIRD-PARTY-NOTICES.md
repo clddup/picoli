@@ -31,12 +31,17 @@ Picoli 的项目代码采用 [GPL-3.0-only](LICENSE)。下列第三方代码保�
 - 上游：[libdeflater/libdeflater](https://github.com/libdeflater/libdeflater)。
 - 本地源码：[vendor/libdeflater](vendor/libdeflater)。
 - 用途：为 C 库 libdeflate 提供 Rust 调用接口。
-- 本地修改：可失败的压缩器构造函数、WASM 分配回调的溢出与空指针检查，以及内存对齐处理。
+- 本地修改：可失败的压缩器构造函数、PNG 残差模式、WASM 分配回调的溢出与空指针检查，以及内存对齐处理。
 - 许可证：`Apache-2.0`。
 - 许可全文：[LICENSE](vendor/libdeflater/LICENSE)。
 - 修改说明：[PATCHES-PICOLI.md](vendor/libdeflater/PATCHES-PICOLI.md)。
 
-C 编码器 [libdeflate](https://github.com/ebiggers/libdeflate) 通过 `libdeflate-sys` 在构建时引入，用于 PNG 的无损重压缩。DEFLATE 匹配、分块、Huffman 和码流编码来自 libdeflate，并非 Picoli 重写。Rust FFI 包装采用 Apache-2.0，C 库采用 MIT 许可证；C 库许可全文见 [libdeflate-COPYING](vendor/licenses/libdeflate-COPYING)。
+### libdeflate-sys 1.27.0 / libdeflate 1.27
+
+- 上游：[libdeflater/libdeflater](https://github.com/libdeflater/libdeflater) 和 [ebiggers/libdeflate](https://github.com/ebiggers/libdeflate)。
+- 本地源码：[vendor/libdeflate-sys](vendor/libdeflate-sys)。静态构建使用其中的 C 库，保留上游分块、Huffman 编码和码流写入实现。
+- 本地修改：跟踪 C 源文件变更，调整高压缩等级的匹配查找和初始估价，增加 WASM SIMD 路径。详见 [修改说明](vendor/libdeflater/PATCHES-PICOLI.md)。
+- 许可证：Rust 绑定 [Apache-2.0](vendor/libdeflate-sys/LICENSE)，C 库 [MIT](vendor/licenses/libdeflate-COPYING)。
 
 ## 其他主要编解码依赖
 

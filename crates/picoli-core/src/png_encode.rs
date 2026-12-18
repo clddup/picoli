@@ -330,13 +330,38 @@ pub(crate) fn encode_with_filter_stats(
         }
     }
 
-    encode_filtered(filtered, layout, level)
+    encode_filtered(
+        filtered,
+        layout,
+        Deflate::Standard(i32::from(level.clamp(1, 12))),
+    )
+}
+
+// The residual model is not suitable for arbitrary lossless RGB streams.
+pub(crate) enum Deflate {
+    Standard(i32),
+    Residual(i32),
+}
+
+impl Deflate {
+    pub(crate) fn compressor(self) -> Result<Option<Compressor>, Error> {
+        let (Self::Standard(level) | Self::Residual(level)) = self;
+        let lvl = CompressionLvl::new(level)
+            .map_err(|e| Error::Encoding(format!("Invalid libdeflate level: {e:?}")))?;
+        let mut compressor = Compressor::try_new(lvl);
+        if matches!(self, Self::Residual(_))
+            && let Some(c) = &mut compressor
+        {
+            c.enable_png_residuals();
+        }
+        Ok(compressor)
+    }
 }
 
 fn encode_filtered(
     filtered: Vec<u8>,
     layout: PngLayout<'_>,
-    level: u8,
+    profile: Deflate,
 ) -> Result<(Vec<u8>, usize), Error> {
     let color_byte = match layout.color_type {
         png::ColorType::Grayscale => 0u8,
@@ -346,9 +371,8 @@ fn encode_filtered(
         png::ColorType::Rgba => 6,
     };
 
-    let lvl = CompressionLvl::new(i32::from(level.clamp(1, 12)))
-        .map_err(|e| Error::Encoding(format!("Invalid libdeflate level: {e:?}")))?;
-    let mut compressor = Compressor::try_new(lvl)
+    let mut compressor = profile
+        .compressor()?
         .ok_or_else(|| Error::Limit("libdeflate compressor allocation failed"))?;
     let bound = compressor.zlib_compress_bound(filtered.len());
     let mut compressed = Vec::new();

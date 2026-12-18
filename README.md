@@ -108,7 +108,8 @@ Picoli 采用 [GNU GPL v3.0](LICENSE)（`GPL-3.0-only`）。
 - [jpeg-encoder](https://github.com/vstroebel/jpeg-encoder)：JPEG 编码，许可证为 `(MIT OR Apache-2.0) AND IJG`。
 - [zune-jpeg](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg)：JPEG 解码，许可证为 `MIT OR Apache-2.0 OR Zlib`。
 - [libdeflater](https://github.com/libdeflater/libdeflater)：libdeflate 的 Rust 包装，许可证为 `Apache-2.0`。
+- [libdeflate-sys](vendor/libdeflate-sys) 和 [libdeflate](https://github.com/ebiggers/libdeflate)：Rust 绑定与 C 压缩库，分别采用 `Apache-2.0` 和 `MIT`。本地修改涉及 PNG 打包时的匹配搜索、初始成本估算和 WASM SIMD。
 
-PNG 编码与 DEFLATE 压缩还使用 `png`、`miniz_oxide` 和 C 库 `libdeflate`。这些底层编解码实现来自上游；Picoli 在此基础上增加图片分析、量化与候选搜索、误差约束和结果选择。
+PNG 编解码还使用 `png`、`miniz_oxide`。Picoli 在这些上游实现的基础上增加图片分析、量化与候选搜索、误差约束和结果选择。
 
 第三方代码保留各自的许可证。来源、版本、本地修改和 IJG 致谢见 [第三方代码与许可说明](THIRD-PARTY-NOTICES.md)。

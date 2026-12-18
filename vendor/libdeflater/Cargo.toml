@@ -74,7 +74,8 @@ name = "custom_benches"
 path = "benches/custom_benches.rs"
 
 [dependencies.libdeflate-sys]
-version = "1.25.2"
+version = "=1.27.0"
+path = "../libdeflate-sys"
 
 [dev-dependencies.adler32]
 version = "1.2.0"

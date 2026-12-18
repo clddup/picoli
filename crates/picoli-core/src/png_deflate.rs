@@ -1,9 +1,10 @@
 //! Exact-pixel PNG recompression at a size-dependent libdeflate level.
-//! Compression algorithms are provided by upstream C libdeflate via libdeflater.
+//! Uses the locally patched C libdeflate via libdeflater.
 use crate::{
     Error, Reference,
     analysis::Analysis,
     optimize::{Candidate, Parameters},
+    png_encode::Deflate,
     quality::{self, Strength},
 };
 use std::{borrow::Cow, ops::Range};
@@ -139,10 +140,8 @@ pub(crate) fn candidate_with_level(
     repack(input, parsed, budget, level_num)
 }
 
-fn compress(filtered: &[u8], level_num: i32) -> Result<Option<Vec<u8>>, Error> {
-    let level = libdeflater::CompressionLvl::new(level_num)
-        .map_err(|e| Error::Encoding(format!("Invalid fixed deflate level: {e:?}")))?;
-    let Some(mut compressor) = libdeflater::Compressor::try_new(level) else {
+fn compress(filtered: &[u8], profile: Deflate) -> Result<Option<Vec<u8>>, Error> {
+    let Some(mut compressor) = profile.compressor()? else {
         return Ok(None);
     };
     let bound = compressor.zlib_compress_bound(filtered.len());
@@ -165,18 +164,18 @@ fn choose_stream(
     reordered: Option<crate::png_rate::graph::Reordered>,
 ) -> Result<Option<Stream>, Error> {
     if let Some(graph) = reordered
-        && let Some(data) = compress(&graph.rows, graph.level)?
+        && let Some(data) = compress(&graph.rows, Deflate::Residual(graph.level))?
     {
         drop(graph.rows);
         if graph.compare_original
-            && let Some(original) = compress(filtered, level)?
+            && let Some(original) = compress(filtered, Deflate::Standard(level))?
             && original.len() <= data.len()
         {
             return Ok(Some((original, None, level)));
         }
         return Ok(Some((data, Some(graph.palette), graph.level)));
     }
-    Ok(compress(filtered, level)?.map(|data| (data, None, level)))
+    Ok(compress(filtered, Deflate::Standard(level))?.map(|data| (data, None, level)))
 }
 
 fn repack(
@@ -267,6 +266,7 @@ fn repack(
         11 if palette.is_some() => "libdeflate11_graph_v1",
         10 if refiltered => "libdeflate10_strips_v1",
         10 => "libdeflate10_v1",
+        11 => "libdeflate11_v1",
         _ => "libdeflate12_v1",
     };
     Ok(Some(Trial {
@@ -327,6 +327,22 @@ pub(crate) fn refine_fast(
     )
 }
 
+fn fast_level(winner: &Candidate, filtered_size: usize) -> i32 {
+    if filtered_size > 512 * 1024 {
+        return 10;
+    }
+    // Unfiltered masks mostly contain long runs. Level 11 retains the
+    // near-optimal parser without the deepest match search.
+    match winner.parameters {
+        Parameters::Png {
+            mapping: crate::palette::MASK_MAPPING,
+            filter: "none",
+            ..
+        } => 11,
+        _ => 12,
+    }
+}
+
 fn refine_impl(
     source: &[u8],
     reference: &Reference,
@@ -356,17 +372,10 @@ fn refine_impl(
     if !admitted(peak, analysis.memory_budget_bytes) {
         return Ok(());
     }
-    // Use level 12 up to 512 KiB (preserving full near-optimal compression on
-    // icons, diagrams and screenshots), and level 10 above 512 KiB where level
-    // 12 gets noticeably slower for negligible savings.
     let Some(parsed) = parse(&winner.data)? else {
         return Ok(());
     };
-    let level = fixed_level.unwrap_or(if parsed.filtered_size <= 512 * 1024 {
-        12
-    } else {
-        10
-    });
+    let level = fixed_level.unwrap_or_else(|| fast_level(winner, parsed.filtered_size));
     let Some(trial) = repack(&winner.data, parsed, analysis.memory_budget_bytes, level)? else {
         return Ok(());
     };

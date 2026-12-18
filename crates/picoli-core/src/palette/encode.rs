@@ -62,6 +62,82 @@ pub(crate) fn encode_for_reference_with(
     Ok(best)
 }
 
+pub(crate) const MASK_MAPPING: &str = "exact_alpha";
+
+pub(crate) struct Mask {
+    pub data: Vec<u8>,
+    pub filter: &'static str,
+    pub order: &'static str,
+}
+
+/// A single ink with varying opacity needs no RGB training. Order entries by
+/// alpha rather than first appearance so PNG predictors see smooth gradients.
+pub(crate) fn encode_mask(reference: &Reference) -> Result<Option<Mask>, Error> {
+    let Some(alpha) = &reference.alpha else {
+        return Ok(None);
+    };
+    let (width, height) = reference.pixels.dimensions();
+    if alpha.dimensions() != (width, height) {
+        return Err(Error::Argument("alpha dimensions differ from RGB"));
+    }
+    let mut colors = [None; 2];
+    let mut used = [false; 256];
+    let mut first_seen = Vec::new();
+    for (rgb, &a) in reference.pixels.pixels().zip(alpha.as_raw()) {
+        // Zero alpha can have its own hidden RGB, but never discard variations.
+        let color = &mut colors[usize::from(a != 0)];
+        if *color.get_or_insert(rgb.0) != rgb.0 {
+            return Ok(None);
+        }
+        if !used[a as usize] {
+            first_seen.push(a);
+            used[a as usize] = true;
+        }
+    }
+    // Small gradients can cost more in PLTE/tRNS than in RGBA. Keep the
+    // general search if the palette alone exceeds 1/16 of the index plane.
+    if first_seen.len() > 16 && 16 * 4 * first_seen.len() > alpha.len() {
+        return Ok(None);
+    }
+    let sorted: Vec<_> = (0..=255u8).filter(|&a| used[a as usize]).collect();
+    let mut best = mask_layout(alpha, colors, &sorted, "alpha")?;
+    // Without prediction, first occurrence can give cheaper DEFLATE literals.
+    if best.filter == "none" && first_seen.len() > 16 && first_seen != sorted {
+        let alt = mask_layout(alpha, colors, &first_seen, "first_seen")?;
+        if alt.data.len() < best.data.len() {
+            best = alt;
+        }
+    }
+    Ok(Some(best))
+}
+
+fn mask_layout(
+    alpha: &image::GrayImage,
+    colors: [Option<[u8; 3]>; 2],
+    levels: &[u8],
+    order: &'static str,
+) -> Result<Mask, Error> {
+    let mut palette = Vec::with_capacity(levels.len());
+    let mut lut = [0; 256];
+    for (i, &a) in levels.iter().enumerate() {
+        lut[a as usize] = i as u8;
+        palette.push(colors[usize::from(a != 0)].expect("observed alpha has a color"));
+    }
+    let trns = levels.strip_suffix(&[255]).unwrap_or(levels);
+    let indices: Vec<_> = alpha.as_raw().iter().map(|&a| lut[a as usize]).collect();
+    let (width, height) = alpha.dimensions();
+    let (data, filter) = if palette.len() <= 16 {
+        encode_indexed(&indices, &palette, trns, width, height)?
+    } else {
+        super::filter::encode_mask_indices(&indices, &palette, trns, width, height)?
+    };
+    Ok(Mask {
+        data,
+        filter,
+        order,
+    })
+}
+
 // Never coarsen alpha or merge hidden colors to fit the 256-entry limit.
 fn try_indexed_rgba(
     pixels: impl Iterator<Item = [u8; 4]>,

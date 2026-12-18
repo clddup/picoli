@@ -98,3 +98,46 @@ fn close_sparse_colors_and_alpha_are_not_merged_by_histogram_cells() {
     let decoded = crate::decode_baseline(&data).unwrap();
     assert_eq!(decoded.rgba().unwrap(), reference.rgba().unwrap());
 }
+
+#[test]
+fn mask_preserves_sparse_full_and_packed_alpha_as_well_as_hidden_rgb() {
+    for levels in [1, 2, 4, 13, 17, 128, 256] {
+        let alpha = image::GrayImage::from_fn(263, 75, |x, y| {
+            image::Luma([(((x + y) * 53 % levels) * 255 / (levels - 1).max(1)) as u8])
+        });
+        let pixels = RgbImage::from_fn(263, 75, |x, y| {
+            image::Rgb(if alpha.get_pixel(x, y)[0] == 0 {
+                [9, 8, 7]
+            } else {
+                [11, 170, 246]
+            })
+        });
+        let reference = Reference {
+            pixels,
+            alpha: Some(alpha),
+            source_format: "png",
+            jpeg_metadata: Default::default(),
+        };
+        let bytes = encode_mask(&reference).unwrap().unwrap().data;
+        let decoded = crate::decode_baseline(&bytes).unwrap();
+        assert_eq!(decoded.alpha, reference.alpha);
+        assert_eq!(decoded.pixels, reference.pixels);
+    }
+}
+
+#[test]
+fn mask_falls_back_even_for_one_changed_hidden_or_visible_channel() {
+    for x in [0, 1, 2] {
+        let mut pixels = RgbImage::new(33, 33);
+        pixels.get_pixel_mut(x, 27)[2] = 1;
+        let reference = Reference {
+            pixels,
+            alpha: Some(image::GrayImage::from_fn(33, 33, |x, _| {
+                image::Luma([[0, 1, 255][x as usize % 3]])
+            })),
+            source_format: "png",
+            jpeg_metadata: Default::default(),
+        };
+        assert!(encode_mask(&reference).unwrap().is_none());
+    }
+}

@@ -15,6 +15,29 @@ pub(super) fn generate(
     rejected: &mut Vec<Job>,
     executor: &impl SearchExecutor,
 ) -> Result<Option<palette_refit::Prepared>, Error> {
+    if let Some(palette::Mask {
+        data,
+        filter,
+        order,
+    }) = palette::encode_mask(&input.reference)?
+    {
+        let mut candidate = Candidate {
+            id: "png-lossless-mask".into(),
+            parameters: Parameters::Png {
+                colors: 1,
+                coherence: 0,
+                filter,
+                mapping: crate::palette::MASK_MAPPING,
+                palette_order: order,
+            },
+            bytes: data.len(),
+            data,
+            score: input.analysis.self_score(),
+        };
+        preserve_png_density(input.source, &mut candidate)?;
+        candidates.push(candidate);
+        return Ok(None);
+    }
     let hist = palette::Histogram::new(&input.reference, &input.analysis);
     let mut search = PngSearch {
         source: input.source,

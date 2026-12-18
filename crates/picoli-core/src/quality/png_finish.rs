@@ -105,11 +105,14 @@ pub fn finish_png_candidates(
     // Graph ordering discards all incoming filters. Avoid a full prefix
     // search for opaque palettes that will be priced again by the graph.
     let skip_prefix = best(candidates.iter(), strength).is_some_and(|winner| {
-        // Direct lattice packing has already priced filters per strip.
+        // Both direct lattice and alpha-mask encoding already priced filters.
         if matches!(
             winner.parameters,
             Parameters::PngDeflatePacked {
                 policy: crate::png_encode::lattice::POLICY,
+                ..
+            } | Parameters::Png {
+                mapping: crate::palette::MASK_MAPPING,
                 ..
             }
         ) {

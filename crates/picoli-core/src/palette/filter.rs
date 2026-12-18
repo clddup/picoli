@@ -77,6 +77,25 @@ fn best_filtered_libdeflate(
     best.ok_or(Error::Encoding("no PNG filter candidates".into()))
 }
 
+// Thin outlines and empty margins make a few sampled rows misleading for
+// masks. Price the full single-byte plane before the final DEFLATE pass.
+pub(super) fn encode_mask_indices(
+    indices: &[u8],
+    palette: &[[u8; 3]],
+    transparencies: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, &'static str), Error> {
+    let layout = PngLayout {
+        width,
+        height,
+        depth: png::BitDepth::Eight,
+        color_type: png::ColorType::Indexed,
+        indexed: Some((palette.as_flattened(), transparencies)),
+    };
+    best_filtered_libdeflate(indices, layout, [true, true, true, true, false], 4)
+}
+
 fn best_filtered(
     data: &[u8],
     layout: PngLayout<'_>,

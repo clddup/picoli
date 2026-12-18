@@ -280,6 +280,36 @@ fn png_density_is_preserved_and_copy_is_idempotent() {
 }
 
 #[test]
+fn transparent_mask_fast_path_preserves_every_sample_including_hidden_rgb() {
+    let mut input = Vec::new();
+    let mut encoder = png::Encoder::new(&mut input, 319, 157);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_filter(png::Filter::NoFilter);
+    encoder.set_compression(png::Compression::Fastest);
+    let pixels: Vec<_> = (0..319 * 157)
+        .flat_map(|i| {
+            let a = (i % 319 + i / 319) as u8;
+            if a == 0 {
+                [77, 88, 99, 0]
+            } else {
+                [9, 100, 255, a]
+            }
+        })
+        .collect();
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&pixels)
+        .unwrap();
+    let result = compress(&input, Strength::default()).unwrap();
+    assert!(result.id.starts_with("png-lossless-mask"));
+    assert!(result.bytes < input.len());
+    assert_eq!(result.score.loss, 0.);
+    let decoded = crate::decode_baseline(&result.data).unwrap();
+    assert_eq!(decoded.rgba().unwrap().as_raw(), &pixels);
+}
+
+#[test]
 fn default_png_cannot_grow_or_exceed_frozen_error_limits() {
     let reference = Reference {
         pixels: image::RgbImage::from_fn(23, 17, |x, y| {
